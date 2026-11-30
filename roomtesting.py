@@ -40,8 +40,7 @@ MIN_RANGE       = 0.2 # set to the robot radius
 MAX_RANGE       = 2.2 # 2 meter range, depth errors grow larger as max_range increases
 # try increasing this number to 5 or more and see what happens
 
-GOAL_OFFSET_M   = (10.00, 10.50)   # (meters right, meters ahead) of spawn
-# here this is unreachable which allows us to see the robot exploring the entire apartment
+GOAL_OFFSET_M   = (2.50, 1.50)  # (meters right, meters ahead) of spawn
 HALF_GRID_CELLS = 40       # 81x81 local grid (+/-10 m)
 # robot spawns in the middle of the grid
 MAX_STEPS       = 300
@@ -751,10 +750,30 @@ def score_episode(controller, gt, grid, exit_rc, moves_ok, collisions, rotations
 #  disparity
 
 class LiveStereoPlotter:
-    def __init__(self, grid, work_w, work_h, gt_free=None):
+    def __init__(self, grid, work_w, work_h, gt_free, goal):
         plt.ion()
         self.gt_free = gt_free
-        self.fig, ((self.ax_grid, self.ax_err), (self.ax_rgb, self.ax_disp)) = plt.subplots(2, 2, figsize=(13, 11.5))
+        # Search from the goal once to find the next step for each cell on the overview.
+        self.gt_next_step = {goal: None} if gt_free[goal] else {}
+        queue = deque(self.gt_next_step)
+        rows, cols = gt_free.shape
+        while queue:
+            row, col = queue.popleft()
+            for dr, dc in CARDINAL_MOVES.values():
+                r, c = row + dr, col + dc
+                neighbor = (r, c)
+                if 0 <= r < rows and 0 <= c < cols and gt_free[neighbor] and neighbor not in self.gt_next_step:
+                    self.gt_next_step[neighbor] = (row, col)
+                    queue.append(neighbor)
+
+        # Give the two map panels the full top row within the 1200 × 800 window.
+        self.fig, axes = plt.subplot_mosaic(
+            [["grid", "grid", "grid", "errors", "errors", "errors"],
+             ["rgb", "rgb", "disparity", "disparity", "ground_truth", "ground_truth"]],
+            height_ratios=(2, 1), figsize=(12, 8), dpi=100,
+        )
+        self.ax_grid, self.ax_err, self.ax_gt = axes["grid"], axes["errors"], axes["ground_truth"]
+        self.ax_rgb, self.ax_disp = axes["rgb"], axes["disparity"]
         self.ax_err.sharex(self.ax_grid)
         self.ax_err.sharey(self.ax_grid)
 
@@ -762,22 +781,22 @@ class LiveStereoPlotter:
         self.im_grid = self.ax_grid.imshow(grid, cmap=self.cmap, vmin=-2.5, vmax=2.5, interpolation="nearest")
         self.path_line, = self.ax_grid.plot([], [], color="#00a86b", linewidth=1.8, marker=".", markersize=4, label="A* planned path")
         self.taken_line, = self.ax_grid.plot([], [], color="#d62728", linewidth=2, marker=".", markersize=4, label="Path taken")
-        self.ax_grid.legend(loc="upper left", fontsize=8)
-        cbar = self.fig.colorbar(self.im_grid, ax=self.ax_grid, ticks=[-2, -1, 0, 1, 2], shrink=0.7)
-        cbar.ax.set_yticklabels(["-2: Robot", "-1: Exit", "0: Free", "1: Blocked", "2: Unknown"])
+        # Use the same below-map swatches for both sets of discrete cell labels.
+        map_legend = dict(loc="upper center", bbox_to_anchor=(0.5, -0.13), fontsize=8)
+        grid_key = [Patch(facecolor=color, edgecolor="#8d99a3", label=label)
+                    for color, label in zip(self.cmap.colors, ("Robot", "Goal", "Free", "Blocked", "Unknown"))]
+        self.ax_grid.legend(handles=[*grid_key, self.path_line, self.taken_line], ncol=4, **map_legend)
 
         self.err_cmap = ListedColormap(["#d9d9d9", "#c6dbef", "#b8e6b8", "#2c3e50", "#e41a1c", "#ff9f1c"])
         self.im_err = self.ax_err.imshow(np.zeros(grid.shape, int), cmap=self.err_cmap, vmin=-0.5, vmax=5.5, interpolation="nearest")
         self.ax_err.legend(handles=[Patch(color=c, label=l) for c, l in zip(
-            ["#d9d9d9", "#c6dbef", "#b8e6b8", "#2c3e50", "#e41a1c", "#ff9f1c"],
-            ["unknown", "reachable, not yet mapped", "free: correct", "blocked: correct",
-             "FALSE-FREE (collision risk)", "PHANTOM (blocked, reachable)"])], loc="upper left", fontsize=8)
+            self.err_cmap.colors,
+            ["Unknown", "Reachable, unmapped", "Correct free", "Correct blocked",
+             "False free", "False blocked"])], ncol=3, **map_legend)
         for ax in (self.ax_grid, self.ax_err):
             ax.set_xticks(np.arange(-0.5, grid.shape[1], 1), minor=True)
             ax.set_yticks(np.arange(-0.5, grid.shape[0], 1), minor=True)
             ax.grid(which="minor", color="#95a5a6", linestyle="-", linewidth=0.3)
-        if gt_free is None:
-            self.ax_err.axis("off")
 
         self.im_rgb = self.ax_rgb.imshow(np.zeros((work_h, work_w, 3), dtype=np.uint8))
         self.ax_rgb.axis("off")
@@ -785,23 +804,55 @@ class LiveStereoPlotter:
         self.im_disp = self.ax_disp.imshow(np.zeros((work_h, work_w), dtype=np.float32), cmap="plasma", vmin=0, vmax=NUM_DISP)
         self.ax_disp.axis("off")
         self.ax_disp.set_title("SGBM disparity (black = rejected)")
+
+        # Draw the reachable map, route line, and robot and goal markers in the overview.
+        gt_cmap = ListedColormap(["#344256", "#f3f5f8"])
+        self.ax_gt.imshow(self.gt_free, cmap=gt_cmap, vmin=0, vmax=1, interpolation="nearest")
+        self.gt_path, = self.ax_gt.plot([], [], color="#3b63ed", linewidth=2.5, label="Shortest route")
+        self.gt_robot, = self.ax_gt.plot([], [], marker="^", markersize=10, markerfacecolor="#0b927d",
+                                        markeredgecolor="white", linestyle="none", label="Robot")
+        self.ax_gt.plot(goal[1], goal[0], marker="*", color="#ffb441", markeredgecolor="#344256",
+                        markersize=11, linestyle="none", label="Goal")
+        self.ax_gt.set(xticks=[], yticks=[])
+        self.ax_gt.set_title("Ground truth\n ", fontsize=10)
+        self.ax_gt.legend(loc="upper center", bbox_to_anchor=(0.5, -0.03), ncol=3, fontsize=8)
+        # Keep the overview focused on the reachable area, including spawn and goal.
+        rows, cols = np.nonzero(self.gt_free)
+        rows = [*rows, HALF_GRID_CELLS, goal[0]]
+        cols = [*cols, HALF_GRID_CELLS, goal[1]]
+        self.ax_gt.set(xlim=(min(cols) - 2, max(cols) + 2), ylim=(max(rows) + 2, min(rows) - 2))
+        # Fix both map views at startup, leaving a stereo-range margin around the room.
+        padding = math.ceil(MAX_RANGE / GRID_SIZE) + 0.5
+        self.ax_grid.set(xlim=(max(-0.5, min(cols) - padding), min(grid.shape[1] - 0.5, max(cols) + padding)),
+                         ylim=(min(grid.shape[0] - 0.5, max(rows) + padding), max(-0.5, min(rows) - padding)))
+        # Reserve space for both lines of the live map titles before laying out the figure.
+        self.ax_grid.set_title("Occupancy grid · Collisions: 0\n ", fontsize=10)
+        self.ax_err.set_title("Grid vs ground truth (robot-radius C-space)\n ", fontsize=10)
         plt.tight_layout()
 
-    def update(self, grid, path, rgb_frame, disp_frame, step_idx, status, taken_path=(), extra=""):
+    def update(self, grid, path, rgb_frame, disp_frame, step_idx, status, taken_path=(), extra="",
+               *, rob_rc, local_yaw, collisions):
         self.im_grid.set_data(grid)
-        known_r, known_c = np.nonzero(grid != UNKNOWN_CELL)                 # auto-zoom: 81x81 stays readable
-        if len(known_r):
-            pad = 4
-            self.ax_grid.set_xlim(max(-0.5, known_c.min() - pad), min(grid.shape[1] - 0.5, known_c.max() + pad))
-            self.ax_grid.set_ylim(min(grid.shape[0] - 0.5, known_r.max() + pad), max(-0.5, known_r.min() - pad))
         self.path_line.set_data([p[1] for p in path], [p[0] for p in path])
         self.taken_line.set_data([p[1] for p in taken_path], [p[0] for p in taken_path])
-        self.ax_grid.set_title(f"Occupancy grid (step {step_idx})\n{status}", fontsize=10)
+        # Show the same running collision count that the episode reports.
+        self.ax_grid.set_title(f"Occupancy grid (step {step_idx}) · Collisions: {collisions}\n{status}", fontsize=10)
         if self.gt_free is not None:
             self.im_err.set_data(error_map(grid, self.gt_free))
             q = grid_quality(grid, self.gt_free)
             self.ax_err.set_title(f"Grid vs ground truth (robot-radius C-space)\nprec={q['blocked_precision']:.2f}  "
                                   f"false-free={q['false_free_rate']:.2f}  coverage={q['coverage']:.2f}", fontsize=10)
+        row, col = rob_rc
+        self.gt_robot.set_data([col], [row])
+        self.gt_robot.set_marker((3, 0, -local_yaw))
+        # Follow the stored steps to draw the remaining route from the tracked cell.
+        route, cell = [], rob_rc
+        while cell in self.gt_next_step:
+            route.append(cell)
+            cell = self.gt_next_step[cell]
+        self.gt_path.set_data([c for r, c in route], [r for r, c in route])
+        remaining = f"{(len(route) - 1) * GRID_SIZE:.2f} m remaining" if route else "unreachable"
+        self.ax_gt.set_title(f"Ground truth\n{remaining}", fontsize=10)
         if rgb_frame is not None:
             self.im_rgb.set_data(rgb_frame)
         if disp_frame is not None:
@@ -810,7 +861,8 @@ class LiveStereoPlotter:
             self.ax_disp.set_title(f"SGBM disparity (black = rejected)\n{extra}", fontsize=9)
         self.fig.canvas.draw()
         self.fig.canvas.flush_events()
-        plt.pause(0.05)
+        # Process GUI events without raising the plot window on each update.
+        self.fig.canvas.start_event_loop(0.05)
 
     def save(self, path="occupancy_final.png"):
         self.fig.savefig(path, dpi=140)
@@ -829,7 +881,8 @@ if __name__ == "__main__":
 
     left0, _ = sync_stereo_rig(controller)
     stereo_mapper = ClassicalStereoMapper.from_frame(left0, pitch_deg=pitch_deg)   # pitch used only if USE_RANSAC_GROUND=False
-    plotter = LiveStereoPlotter(occ_grid, stereo_mapper.W, stereo_mapper.H, gt["gt_free"])
+    # Give the overview the same goal cell already used by navigation.
+    plotter = LiveStereoPlotter(occ_grid, stereo_mapper.W, stereo_mapper.H, gt["gt_free"], exit_rc)
     TIMES.clear()
 
     local_yaw    = 0
@@ -855,8 +908,10 @@ if __name__ == "__main__":
         frame_now = controller.last_event.frame
         ex = stereo_mapper.last
         info = (f"RANSAC floor: pitch={ex['pitch_est']:.1f} deg, cam h={ex['cam_h_est']:.2f} m" if "pitch_est" in ex else "")
+        # Refresh the overview from the current tracked cell and heading.
         plotter.update(occ_grid, path, frame_now, last_disp, step,
-                       f"Robot {rob_rc} -> Goal {exit_rc} | next: {move_name}", taken_path, info)
+                       f"Robot {rob_rc} -> Goal {exit_rc} | next: {move_name}", taken_path, info,
+                       rob_rc=rob_rc, local_yaw=local_yaw, collisions=collisions)
 
         if move_name is None:
             if rob_rc not in scanned:                # stuck: one 360 scan per cell
@@ -889,8 +944,10 @@ if __name__ == "__main__":
             collisions += 1
 
     threshold_grid(occ_grid, log_odds, visited_free, rob_rc, exit_rc)
+    # Show the final robot pose and remaining route in the saved dashboard.
     plotter.update(occ_grid, [], controller.last_event.frame, last_disp, steps,
-                   "GOAL REACHED!" if rob_rc == exit_rc else "STOPPED (no path / step limit)", taken_path)
+                   "GOAL REACHED!" if rob_rc == exit_rc else "STOPPED (no path / step limit)", taken_path,
+                   rob_rc=rob_rc, local_yaw=local_yaw, collisions=collisions)
     plotter.save("occupancy_final.png")
 
     res = score_episode(controller, gt, occ_grid, exit_rc, moves_ok, collisions, rotations, frames, steps)
