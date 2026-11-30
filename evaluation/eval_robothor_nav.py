@@ -5,8 +5,14 @@ Generates a 4-page PDF benchmark report (classical stereo baseline vs. deep lear
 and a companion CSV with per-scene metrics and exact goal offsets.
 """
 import csv
+import json
 import math
+import os
+import signal
+import subprocess
+import sys
 from collections import deque
+from pathlib import Path
 
 import numpy as np
 import matplotlib
@@ -25,6 +31,7 @@ import roomtesting as rt
 SCENES = [f"FloorPlan_Val{i}_{j}" for i in range(1, 4) for j in range(1, 6)]
 OUT_PDF = "classical_stereo_val_report.pdf"
 OUT_CSV = "classical_stereo_val_metrics.csv"
+SCENE_TIMEOUT_S = 120
 
 ERR_COLORS = ["#d9d9d9", "#c6dbef", "#b8e6b8", "#2c3e50", "#e41a1c", "#ff9f1c"]
 ERR_LABELS = [
@@ -94,6 +101,7 @@ def run_scene(scene_name: str):
         frames += 4
         rotations += 4
         scanned = {rob_rc}
+        route = rt.CommittedRoute()
         stop_reason = "step_limit"
 
         for step in range(rt.MAX_STEPS):
@@ -103,11 +111,8 @@ def run_scene(scene_name: str):
                 break
 
             with rt.timed("planning"):
-                move_name, path = rt.next_move(occ_grid)
-                if move_name is None and not path:
-                    strict = occ_grid.copy()
-                    rt.threshold_grid(strict, log_odds, visited_free, rob_rc, exit_rc, strict=True)
-                    move_name, path = rt.next_move(strict)
+                route.plan(occ_grid, log_odds, rob_rc, exit_rc, scanned, visited_free, heading=local_yaw)
+                move_name = route.next_direction()
 
             if move_name is None:
                 if rob_rc not in scanned:
@@ -133,6 +138,7 @@ def run_scene(scene_name: str):
             success, rob_rc, local_yaw = rt.execute_move(
                 controller, move_name, occ_grid, log_odds, rob_rc, exit_rc, local_yaw
             )
+            route.moved(success)
             if success:
                 moves_ok += 1
                 visited_free.add(rob_rc)
@@ -223,7 +229,7 @@ def build_pdf(rows, err_maps, out_pdf=OUT_PDF):
         ax_txt.axis("off")
         spec_text = (
             "ACTIVE ABLATION & RUN SETTINGS\n"
-            f"   USE_CLAHE={rt.USE_CLAHE}  |  USE_RANSAC_GROUND={rt.USE_RANSAC_GROUND}  |  USE_RAYCAST={rt.USE_RAYCAST}\n"
+            f"   USE_CLAHE={rt.USE_CLAHE}  |  USE_RANSAC_GROUND={rt.USE_RANSAC_GROUND}\n"
             f"   GOAL=Farthest Point Reachable  |  MAX_STEPS={rt.MAX_STEPS}"
         )
         ax_txt.text(
@@ -442,20 +448,61 @@ def build_pdf(rows, err_maps, out_pdf=OUT_PDF):
         plt.close(fig)
 
 
-if __name__ == "__main__":
+def run_scene_with_timeout(scene):
+    """Run a scene in its own process so a blocked Unity startup can be retried."""
+    command = [sys.executable, str(Path(__file__).resolve()), "--worker", scene]
+    separate_group = os.name == "posix"
+    for attempt in (1, 2):
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True,
+                              start_new_session=separate_group) as worker:
+            try:
+                output, _ = worker.communicate(timeout=SCENE_TIMEOUT_S)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+                # Kill this worker's Unity instance along with Python on macOS/Linux.
+                try:
+                    if separate_group:
+                        os.killpg(worker.pid, signal.SIGKILL)
+                    else:
+                        worker.kill()
+                except ProcessLookupError:
+                    pass
+                worker.wait()
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+                if attempt == 2:
+                    raise TimeoutError(f"{scene} exceeded {SCENE_TIMEOUT_S}s twice.") from exc
+                print(f"   -> Timed out after {SCENE_TIMEOUT_S}s. Restarting Unity for {scene}.", flush=True)
+                continue
+
+            if worker.returncode:
+                raise RuntimeError(f"{scene} evaluator exited with status {worker.returncode}.")
+            result, error_grid = json.loads(output.splitlines()[-1])
+            return result, np.asarray(error_grid, dtype=int)
+
+
+def main():
     all_rows, all_errs = [], []
     for i, scene in enumerate(SCENES, 1):
         print(f"[{i:02d}/{len(SCENES)}] Evaluating {scene} ...", flush=True)
-        res, err_img = run_scene(scene)
+        res, err_img = run_scene_with_timeout(scene)
         all_rows.append(res)
         all_errs.append(err_img)
+        save_csv(all_rows, OUT_CSV)
         print(
             f"   -> goal={res['goal_euclid_m']:.2f}m (dx={res['goal_dx_m']:+.2f}, dz={res['goal_dz_m']:+.2f}) "
             f"succ={res['success']} spl={_fmt(res['spl'])} coll={res['collisions']} "
+            f"rot={res['rotations']} steps={res['nav_steps']} "
             f"F1={_fmt(res['blocked_f1'])} perc={_fmt(res['perception_ms_per_frame'], '{:.1f}')}ms/fr"
         )
 
-    save_csv(all_rows, OUT_CSV)
     build_pdf(all_rows, all_errs, OUT_PDF)
     print(f"\nSaved PDF report -> {OUT_PDF}")
     print(f"Saved raw CSV    -> {OUT_CSV}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--worker":
+        metrics, errors = run_scene(sys.argv[2])
+        print(json.dumps((metrics, errors.tolist())), flush=True)
+    else:
+        main()

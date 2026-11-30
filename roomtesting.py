@@ -10,7 +10,8 @@ PERFECT INFORMATION STILL USED:
 PERFECT INFORMATION REMOVED:
   * camera pitch and camera height: estimated per frame by RANSAC on the stereo points
     (USE_RANSAC_GROUND=False falls back to the known values = the oracle, for comparison).
-Ground truth (reachable positions) is used for the errors and the final score.
+Simulator reachable positions support evaluation, the reference display, and
+selection of the destination coordinate in reference mode. A* uses the stereo map.
 """
 import heapq
 import math
@@ -41,11 +42,12 @@ MAX_RANGE       = 2.2 # 2 meter range, depth errors grow larger as max_range inc
 # try increasing this number to 5 or more and see what happens
 
 GOAL_OFFSET_M   = (10.00, 10.50)   # (meters right, meters ahead) of spawn
-# here this is unreachable which allows us to see the robot exploring the entire apartment
 HALF_GRID_CELLS = 40       # 81x81 local grid (+/-10 m)
 # robot spawns in the middle of the grid
+# "goal" uses GOAL_OFFSET_M, "reference" selects a reachable goal, and "explore" visits frontiers.
+NAVIGATION_MODE = "reference"
+FRONTIER_MIN_GAIN = 4       # distinct visible unknown cells needed to justify a scan
 MAX_STEPS       = 300
-# 300 steps should be enough to explore the entire map for any robothor scene
 ROBOT_RADIUS_M  = 0.20     # evaluation only, ground truth reachable cells are robot-center positions (C-space)
 # configuration space in robotics is the set of all possible positions of the robot's reference point (usually its center) such that the robot does not collide with any obstacles in the environment. 
 # The robot's radius is used to determine how close the robot can get to obstacles without colliding, 
@@ -224,7 +226,7 @@ def init_environment(render_depth=False):
     log_odds[rob_rc] = VISIT_LOCK
     #start cell is a known free cell, cell has been visited so it is locked in log odds terms
     grid[exit_rc] = EXIT_LOCATION
-    grid[rob_rc]  = ROBOT_LOCATION
+    grid[rob_rc] = ROBOT_LOCATION
     return controller, grid, log_odds, rob_rc, exit_rc, float(horizon)
 
 # converts continuous log odds into labels for the A* planner/grid
@@ -238,8 +240,10 @@ def threshold_grid(grid, log_odds, visited_free, rob_rc, exit_rc, strict=False):
     if visited_free: # if the robot has stood on somewhere without collision it's free
         vr, vc = zip(*[(r, c) for (r, c) in visited_free if 0 <= r < rows and 0 <= c < cols])
         grid[list(vr), list(vc)] = FREE_CELL
-    grid[exit_rc] = EXIT_LOCATION
-    grid[rob_rc]  = ROBOT_LOCATION
+    if exit_rc is not None:
+        grid[exit_rc] = EXIT_LOCATION
+    if rob_rc is not None:
+        grid[rob_rc] = ROBOT_LOCATION
 
 
 #Geometry Primitives
@@ -521,7 +525,9 @@ class ClassicalStereoMapper:
             # mutable: cells vision is not allowed to change are cells with collisions, robot cell, goal, 
             # and cells robot drove on
             mutable = log_odds < BUMP_LOCK                          # collisions are final
-            mutable[rob_rc] = mutable[exit_rc] = False
+            mutable[rob_rc] = False
+            if exit_rc is not None:
+                mutable[exit_rc] = False
             if visited_free:
                 vr, vc = zip(*visited_free)
                 mutable[list(vr), list(vc)] = False
@@ -568,55 +574,201 @@ def scan_all_directions_stereo(controller, mapper, grid, log_odds, visited_free,
 
 
 
-# A* algorithm, 4 way movement, Manhattan distance, soft obstacle clearance
-def next_move(grid: np.ndarray):  # the robot size is 1x1 so we can treat it as a point in the grid
+def next_move(grid: np.ndarray, excluded_steps=(), *, heading=None):
+    """Plan four-connected moves, accounting for turns when heading is supplied."""
     rows, cols = grid.shape
-    robot_pts = np.argwhere(grid == ROBOT_LOCATION)
-    exit_pts  = np.argwhere(grid == EXIT_LOCATION)
-    if robot_pts.size == 0 or exit_pts.size == 0:
-        return None, []  # we return none for no path
-    start, goal = tuple(int(v) for v in robot_pts[0]), tuple(int(v) for v in exit_pts[0])
+    robot = np.argwhere(grid == ROBOT_LOCATION)
+    exits = np.argwhere(grid == EXIT_LOCATION)
+    if not robot.size or not exits.size:
+        return None, []
+    start, goal = tuple(map(int, robot[0])), tuple(map(int, exits[0]))
 
-    # soft clearance: discourages hugging walls on a 0.25 m grid without hard-blocking 0.5 m doorways
     near_blocked = cv2.dilate((grid == BLOCKED_CELL).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
-    heuristic = lambda p: abs(p[0] - goal[0]) + abs(p[1] - goal[1])
-  # heuristic is h(n) = Manhattan distance from the current cell to the exit cell
-    # heuristic can never overestimate the cost to reach the goal, so we use Manhattan distance
-    pq = [(heuristic(start), 0.0, start)]  # priority queue is a list of tuples (estimated total cost, cost to reach, coordinate)
-    cost_to_reach, came_from = {start: 0.0}, {}  # cost_to_reach is a dictionary that maps coordinates to the cost to reach that coordinate from the start coordinate
-    # came_from is a dictionary that maps coordinates to the coordinate that we came from to reach that coordinate
-    while pq:
-        _, g_cost, curr = heapq.heappop(pq)  # pop the coordinate with the lowest estimated total cost from the priority queue
-        # the first variable is the estimated total cost, we don't need it
-        if curr == goal:  # we have reached the exit, reconstruct the path
-            path = [curr]
-            while path[-1] != start:  # reconstruct the path by following the came_from dictionary from the exit to the start
-                path.append(came_from[path[-1]])
-            path.reverse()
-            if len(path) < 2:  # if the path is only 1 step long, we are already at the exit, so there is no next move
-                return None, path
-            delta = (path[1][0] - start[0], path[1][1] - start[1])  # here we calculate the delta between the first step and the start coordinate to determine the move name
-            # the name of the move is used to turn the robot in the right direction to reach the exit
-            return next(k for k, v in CARDINAL_MOVES.items() if v == delta), path
-        if g_cost > cost_to_reach[curr]:  # there exists a better path, skip this one
+
+    def distance(cell):
+        return abs(cell[0] - goal[0]) + abs(cell[1] - goal[1])
+
+    start_state = (start, heading)
+    queue = [(distance(start), 0.0, start_state)]
+    costs, previous = {start_state: 0.0}, {}
+    while queue:
+        _, cost, state = heapq.heappop(queue)
+        if cost > costs[state]:
             continue
-        for dr, dc in CARDINAL_MOVES.values():   # calculate the neighbor coordinate by adding the delta to the current coordinate
-            nb = (curr[0] + dr, curr[1] + dc)
-            if not (0 <= nb[0] < rows and 0 <= nb[1] < cols) or grid[nb] == BLOCKED_CELL:
-                continue  # check if the neighbor coordinate is within the grid bounds and not blocked
-            step = 1.25 if grid[nb] == UNKNOWN_CELL else 1.0
-            if near_blocked[nb] and nb != goal:
-                step += 0.90  # calculate the cost to reach the neighbor coordinate
-            # small penalty (+0.25) is added if the neighbor cell is unknown, to encourage exploration of known free cells first
-              # additional penalty (+0.90) is added if the cell is adjacent to a blocked cell (unless it is the goal)
-            if g_cost + step < cost_to_reach.get(nb, float("inf")):
-                 # if the tentative cost to reach the neighbor coordinate is less than the previously recorded cost, update the cost and path
-                 # we push the neighbor coordinate onto the priority queue with its estimated total cost and tentative cost
-                # priority queue is a min-heap, so the coordinate with the lowest estimated total cost will be popped first
-                cost_to_reach[nb] = g_cost + step
-                came_from[nb] = curr
-                heapq.heappush(pq, (g_cost + step + heuristic(nb), g_cost + step, nb))
-    return None, [] # the function returns None if there is no path to the exit, and an empty list for the path
+
+        cell, yaw = state
+        if cell == goal:
+            path = [cell]
+            while state != start_state:
+                state = previous[state]
+                path.append(state[0])
+            path.reverse()
+            if len(path) == 1:
+                return None, path
+            delta = (path[1][0] - start[0], path[1][1] - start[1])
+            return next(name for name, move in CARDINAL_MOVES.items() if move == delta), path
+
+        for name, (dr, dc) in CARDINAL_MOVES.items():
+            neighbor = (cell[0] + dr, cell[1] + dc)
+            r, c = neighbor
+            if not (0 <= r < rows and 0 <= c < cols) or grid[neighbor] == BLOCKED_CELL:
+                continue
+            if state == start_state and neighbor in excluded_steps:
+                continue
+
+            step_cost = 1.25 if grid[neighbor] == UNKNOWN_CELL else 1.0
+            if near_blocked[neighbor] and neighbor != goal:
+                step_cost += 0.90  # soft clearance leaves narrow passages available
+            next_yaw = None
+            if yaw is not None:
+                next_yaw = MOVE_TO_YAW[name]
+                angle = abs(next_yaw - yaw)
+                # A quarter-turn costs less than one forward move.
+                step_cost += 0.35 * min(angle, 360 - angle) / 90
+
+            next_state = (neighbor, next_yaw)
+            total = cost + step_cost
+            if total < costs.get(next_state, float("inf")):
+                costs[next_state] = total
+                previous[next_state] = state
+                heapq.heappush(queue, (total + distance(neighbor), total, next_state))
+    return None, []
+
+
+def frontier_gain(grid, cell):
+    """Count unknown cells visible along map rays; walls occlude gain."""
+    visible = set()
+    radius = int(MAX_RANGE / GRID_SIZE)
+    for angle in np.linspace(0, 2 * math.pi, 48, endpoint=False):
+        for d in range(1, radius + 1):
+            r = cell[0] + round(d * math.sin(angle))
+            c = cell[1] + round(d * math.cos(angle))
+            if not (0 <= r < grid.shape[0] and 0 <= c < grid.shape[1]):
+                break
+            if grid[r, c] == BLOCKED_CELL:
+                break
+            if grid[r, c] == UNKNOWN_CELL:
+                visible.add((r, c))
+                break  # gain beyond the first unseen surface is speculative
+    return len(visible)
+
+
+def frontier_path(grid, log_odds, start, scanned, visited_free, excluded_steps=()):
+    """Route over known free space to a useful frontier scan position.
+
+    Travel through known free space to scan or probe an adjacent unknown cell.
+    Prefer high-gain scans, then short bridges toward observed floor. Low-gain
+    scans and probes from fully scanned cells keep the search going if needed.
+    Prefer unknown cells with less obstacle evidence when probing.
+    """
+    free = log_odds <= L_FREE
+    for cell in visited_free:
+        free[cell] = log_odds[cell] < BUMP_LOCK
+    free[start] = True
+    unknown = (grid == UNKNOWN_CELL)
+    distance, parent = {start: 0}, {}
+    queue = deque([start])
+    best_target, best_rank = None, (0, 0.0)
+    rows, cols = grid.shape
+    while queue:
+        cell = queue.popleft()
+        r, c = cell
+        neighbors = [(r + dr, c + dc) for dr, dc in CARDINAL_MOVES.values()
+                     if 0 <= r + dr < rows and 0 <= c + dc < cols
+                     and (cell != start or (r + dr, c + dc) not in excluded_steps)]
+        if cell not in scanned and any(unknown[nb] for nb in neighbors):
+            gain = frontier_gain(grid, cell)
+            rank = (5 if gain >= FRONTIER_MIN_GAIN else 3, gain / (distance[cell] + 1))
+            if rank > best_rank:
+                best_target, best_rank = (cell, None), rank
+        for nb in neighbors:
+            if unknown[nb]:
+                obstacle_evidence = float(log_odds[nb])
+                priority = 0
+                if cell in scanned:
+                    priority = 1 if obstacle_evidence > 0 else 2
+                if obstacle_evidence <= 0:
+                    dr, dc = nb[0] - r, nb[1] - c
+                    # Cross the near-field blind spot one cell at a time.
+                    for ahead in (2, 3):
+                        nr, nc = r + ahead * dr, c + ahead * dc
+                        if not (0 <= nr < rows and 0 <= nc < cols) or grid[nr, nc] == BLOCKED_CELL:
+                            break
+                        if free[nr, nc]:
+                            priority = 4
+                            break
+                rank = (priority, 1.0 / ((distance[cell] + 1) * (1 + max(0, obstacle_evidence))))
+                if priority and rank > best_rank:
+                    best_target, best_rank = (cell, nb), rank
+            if free[nb] and nb not in distance:
+                distance[nb] = distance[cell] + 1
+                parent[nb] = cell
+                queue.append(nb)
+    if best_target is None:
+        return []
+    approach, probe = best_target
+    path = [approach]
+    while path[-1] != start:
+        path.append(parent[path[-1]])
+    return path[::-1] + ([probe] if probe is not None else [])
+
+
+class CommittedRoute:
+    """Keep the chosen route across turns and reject blocked steps until moving."""
+
+    def __init__(self):
+        self.path = []
+        self.strict = False
+        self.rejected_steps = set()
+        self.moved_since_plan = False
+
+    def plan(self, grid, log_odds, start, goal, scanned, visited_free, *, explore=False, heading=None):
+        check_ahead = self.moved_since_plan and not explore
+        self.moved_since_plan = False
+        if len(self.path) > 1:
+            target = self.path[1]
+            limit = L_STRICT if self.strict else L_OCC
+            if log_odds[target] < limit and (self.strict or grid[target] != BLOCKED_CELL):
+                # After moving, check four more cells along the route for new obstacles.
+                if not (check_ahead and any(log_odds[cell] >= limit for cell in self.path[2:6])):
+                    return self.path
+            else:
+                self.rejected_steps.add(target)
+            self.path = []
+
+        if self.path:
+            return self.path
+
+        self.strict = False
+        if explore:
+            self.path = frontier_path(grid, log_odds, start, scanned, visited_free, self.rejected_steps)
+            return self.path
+
+        if log_odds[goal] >= BUMP_LOCK:
+            return []
+        _, self.path = next_move(grid, self.rejected_steps, heading=heading)
+        if not self.path:
+            strict_grid = grid.copy()
+            threshold_grid(strict_grid, log_odds, visited_free, start, goal, strict=True)
+            _, self.path = next_move(strict_grid, self.rejected_steps, heading=heading)
+            self.strict = bool(self.path)
+        return self.path
+
+    def moved(self, success):
+        if success:
+            self.path = self.path[1:]
+            self.moved_since_plan = True
+            self.rejected_steps.clear()
+        else:
+            self.rejected_steps.add(self.path[1])
+            self.path = []
+
+    def next_direction(self):
+        if len(self.path) > 1:
+            start, target = self.path[:2]
+            delta = (target[0] - start[0], target[1] - start[1])
+            return next(name for name, direction in CARDINAL_MOVES.items() if direction == delta)
+        return None
 
 
 # Self Tracked Motion Execution
@@ -648,12 +800,18 @@ def execute_move(controller, move_name, grid, log_odds, rob_rc, exit_rc, local_y
 
 
 
-# EVALUATION (ground truth; evaluation + visualisation only, never seen by the navigator)
+# Simulator ground truth for scoring, display, and reference target selection.
 
 def _to_local(spawn, x, z):
     sx, sz, yaw = spawn
     dx, dz = x - sx, z - sz
     return dx * math.cos(yaw) - dz * math.sin(yaw), dx * math.sin(yaw) + dz * math.cos(yaw)
+
+
+def world_to_grid(spawn, position):
+    x, z = _to_local(spawn, position["x"], position["z"])
+    return (round(HALF_GRID_CELLS - z / GRID_SIZE), round(HALF_GRID_CELLS + x / GRID_SIZE))
+
 
 # Capture the ground truth
 def capture_gt(controller):
@@ -664,12 +822,13 @@ def capture_gt(controller):
     reach = controller.step(action="GetReachablePositions").metadata["actionReturn"] or []
     n = 2 * HALF_GRID_CELLS + 1
     free = np.zeros((n, n), bool)
+    positions = {}
     for p in reach:
-        lx, lz = _to_local(spawn, p["x"], p["z"])
-        r, c = round(HALF_GRID_CELLS - lz / GRID_SIZE), round(HALF_GRID_CELLS + lx / GRID_SIZE)
+        r, c = world_to_grid(spawn, p)
         if 0 <= r < n and 0 <= c < n:
             free[r, c] = True
-    return dict(spawn=spawn, gt_free=free)
+            positions[r, c] = p
+    return dict(spawn=spawn, gt_free=free, positions=positions)
 
 
 def _eval_masks(grid):
@@ -708,22 +867,40 @@ def grid_quality(grid, gt_free):
                 coverage=float((free_p & gt_free).sum() / max(int(gt_free.sum()), 1)))
 
 
-def bfs_cells(free, start, goal):
-    #Shortest 4-connected path in cells on the GT free mask (same action space as the robot)
-    # use to compare path length
-    if not (free[start] and free[goal]):
-        return None
-    dist, q = {start: 0}, deque([start])
+def shortest_path_tree(free, root):
+    """Map each reachable cell to the next step on a shortest route to root."""
+    rows, cols = free.shape
+    if not (0 <= root[0] < rows and 0 <= root[1] < cols and free[root]):
+        return {}
+    toward_root, q = {root: None}, deque([root])
     while q:
         cur = q.popleft()
-        if cur == goal:
-            return dist[cur]
         for dr, dc in CARDINAL_MOVES.values():
             nb = (cur[0] + dr, cur[1] + dc)
-            if 0 <= nb[0] < free.shape[0] and 0 <= nb[1] < free.shape[1] and free[nb] and nb not in dist:
-                dist[nb] = dist[cur] + 1
+            if 0 <= nb[0] < rows and 0 <= nb[1] < cols and free[nb] and nb not in toward_root:
+                toward_root[nb] = cur
                 q.append(nb)
-    return None
+    return toward_root
+
+
+def path_to_root(tree, start):
+    path = []
+    if start in tree:
+        cell = start
+        while cell is not None:
+            path.append(cell)
+            cell = tree[cell]
+    return path
+
+
+def reference_goal(free, start):
+    # BFS visits cells in distance order. The last cell is a fixed reference.
+    return next(reversed(shortest_path_tree(free, start)), start)
+
+
+def bfs_cells(free, start, goal):
+    path = path_to_root(shortest_path_tree(free, goal), start)
+    return len(path) - 1 if path else None
 
 
 def score_episode(controller, gt, grid, exit_rc, moves_ok, collisions, rotations, frames, steps):
@@ -745,51 +922,89 @@ def score_episode(controller, gt, grid, exit_rc, moves_ok, collisions, rotations
 
 
 
-#LIVE PLOT: occupancy grid
-# grid vs ground truth
-# left camera
-#  disparity
-
 class LiveStereoPlotter:
-    def __init__(self, grid, work_w, work_h, gt_free=None):
+    def __init__(self, grid, work_w, work_h, gt, goal, *, explore=False, reference=False):
         plt.ion()
-        self.gt_free = gt_free
-        self.fig, ((self.ax_grid, self.ax_err), (self.ax_rgb, self.ax_disp)) = plt.subplots(2, 2, figsize=(13, 11.5))
+        self.gt_free = gt["gt_free"]
+        self.spawn = gt["spawn"]
+        spawn_cell = world_to_grid(self.spawn, {"x": self.spawn[0], "z": self.spawn[1]})
+        if explore:
+            goal = reference_goal(self.gt_free, spawn_cell)
+        self.gt_route = shortest_path_tree(self.gt_free, goal)
+        show_reference = explore or reference
+        self.route_label = "Reference route" if show_reference else "Goal route"
+        self.fig, axes = plt.subplots(3, 3, figsize=(10, 6), dpi=100,
+                                      gridspec_kw={"height_ratios": (1, 0.22, 1)})
+        self.ax_grid, self.ax_err, self.ax_gt = axes[0]
+        key_grid, key_err, key_gt = axes[1]
+        self.ax_rgb, self.ax_disp, self.ax_local = axes[2]
+        for ax in axes[1]:
+            ax.set_axis_off()
+        key_style = dict(loc="center", fontsize=8, frameon=False, handlelength=1.05,
+                         handletextpad=0.35, columnspacing=0.55, borderpad=0.15)
+        self.fig.subplots_adjust(left=0.04, right=0.985, bottom=0.025, top=0.93, wspace=0.17, hspace=0.26)
         self.ax_err.sharex(self.ax_grid)
         self.ax_err.sharey(self.ax_grid)
+        self.ax_grid.set_title("Occupancy grid\n ", fontsize=10)
+        self.ax_err.set_title("Map errors vs. ground truth\n ", fontsize=10)
 
         self.cmap = ListedColormap(["#2b83ba", "#fdae61", "#ffffff", "#2c3e50", "#bdc3c7"])   # robot, exit, free, blocked, unknown
         self.im_grid = self.ax_grid.imshow(grid, cmap=self.cmap, vmin=-2.5, vmax=2.5, interpolation="nearest")
-        self.path_line, = self.ax_grid.plot([], [], color="#00a86b", linewidth=1.8, marker=".", markersize=4, label="A* planned path")
-        self.taken_line, = self.ax_grid.plot([], [], color="#d62728", linewidth=2, marker=".", markersize=4, label="Path taken")
-        self.ax_grid.legend(loc="upper left", fontsize=8)
-        cbar = self.fig.colorbar(self.im_grid, ax=self.ax_grid, ticks=[-2, -1, 0, 1, 2], shrink=0.7)
-        cbar.ax.set_yticklabels(["-2: Robot", "-1: Exit", "0: Free", "1: Blocked", "2: Unknown"])
+        self.path_line, = self.ax_grid.plot([], [], color="#00a86b", linewidth=1.8, marker=".", markersize=4, label="Plan")
+        self.taken_line, = self.ax_grid.plot([], [], color="#d62728", linewidth=2, marker=".", markersize=4, label="Traveled")
+        grid_key = [Patch(facecolor=color, edgecolor="#8d99a3", label=label) for color, label in
+                    zip(self.cmap.colors, ("Robot", "Goal", "Free", "Blocked", "Unknown"))]
+        key_grid.legend(handles=[*grid_key, self.path_line, self.taken_line],
+                        ncol=4, **key_style)
 
         self.err_cmap = ListedColormap(["#d9d9d9", "#c6dbef", "#b8e6b8", "#2c3e50", "#e41a1c", "#ff9f1c"])
         self.im_err = self.ax_err.imshow(np.zeros(grid.shape, int), cmap=self.err_cmap, vmin=-0.5, vmax=5.5, interpolation="nearest")
-        self.ax_err.legend(handles=[Patch(color=c, label=l) for c, l in zip(
-            ["#d9d9d9", "#c6dbef", "#b8e6b8", "#2c3e50", "#e41a1c", "#ff9f1c"],
-            ["unknown", "reachable, not yet mapped", "free: correct", "blocked: correct",
-             "FALSE-FREE (collision risk)", "PHANTOM (blocked, reachable)"])], loc="upper left", fontsize=8)
+        key_err.legend(handles=[Patch(color=color, label=label) for color, label in zip(
+            self.err_cmap.colors, ("Unknown", "Unmapped", "Free ✓", "Blocked ✓",
+                                   "False free", "False blocked"))],
+                       ncol=3, **key_style)
         for ax in (self.ax_grid, self.ax_err):
             ax.set_xticks(np.arange(-0.5, grid.shape[1], 1), minor=True)
             ax.set_yticks(np.arange(-0.5, grid.shape[0], 1), minor=True)
             ax.grid(which="minor", color="#95a5a6", linestyle="-", linewidth=0.3)
-        if gt_free is None:
-            self.ax_err.axis("off")
-
         self.im_rgb = self.ax_rgb.imshow(np.zeros((work_h, work_w, 3), dtype=np.uint8))
         self.ax_rgb.axis("off")
         self.ax_rgb.set_title("Left head camera (RGB)")
         self.im_disp = self.ax_disp.imshow(np.zeros((work_h, work_w), dtype=np.float32), cmap="plasma", vmin=0, vmax=NUM_DISP)
         self.ax_disp.axis("off")
-        self.ax_disp.set_title("SGBM disparity (black = rejected)")
-        plt.tight_layout()
+        self.ax_disp.set_title("SGBM disparity (black = rejected)\n ", fontsize=9)
 
-    def update(self, grid, path, rgb_frame, disp_frame, step_idx, status, taken_path=(), extra=""):
+        gt_cmap = ListedColormap(["#344256", "#f3f5f8"])
+        self.gt_paths, self.gt_robots = [], []
+        for ax in (self.ax_gt, self.ax_local):
+            ax.imshow(self.gt_free, cmap=gt_cmap, vmin=0, vmax=1, interpolation="nearest")
+            path, = ax.plot([], [], color="#3b63ed", linewidth=2.5, label="Shortest")
+            robot, = ax.plot([], [], marker="^", markersize=10, markerfacecolor="#0b927d",
+                             markeredgecolor="white", linestyle="none", label="Robot")
+            ax.plot(goal[1], goal[0], marker="*", color="#ffb441", markeredgecolor="#344256",
+                    markersize=11, linestyle="none", label="Reference" if show_reference else "Goal")
+            self.gt_paths.append(path)
+            self.gt_robots.append(robot)
+            ax.set_xticks([])
+            ax.set_yticks([])
+        self.ax_local.set_title("Local ground truth · 5 m × 5 m", fontsize=10)
+        self.ax_gt.set_title(f"Ground truth · {self.route_label.lower()}\n ", fontsize=10)
+        handles, _ = self.ax_gt.get_legend_handles_labels()
+        key_gt.legend(handles=handles + [Patch(facecolor=gt_cmap(1), edgecolor="#8d99a3", label="Reachable"),
+                                         Patch(color=gt_cmap(0), label="Unreachable")],
+                      ncol=3, **key_style)
+
+        rows, cols = np.nonzero(self.gt_free)
+        rows = [*rows, spawn_cell[0], goal[0]]
+        cols = [*cols, spawn_cell[1], goal[1]]
+        pad = 2
+        self.ax_gt.set_xlim(min(cols) - pad, max(cols) + pad)
+        self.ax_gt.set_ylim(max(rows) + pad, min(rows) - pad)
+
+    def update(self, grid, path, rgb_frame, disp_frame, step_idx, status, taken_path=(), extra="", *, agent):
         self.im_grid.set_data(grid)
-        known_r, known_c = np.nonzero(grid != UNKNOWN_CELL)                 # auto-zoom: 81x81 stays readable
+        # Zoom to mapped cells. The ground-truth overview shows distant goals.
+        known_r, known_c = np.nonzero((grid != UNKNOWN_CELL) & (grid != EXIT_LOCATION))
         if len(known_r):
             pad = 4
             self.ax_grid.set_xlim(max(-0.5, known_c.min() - pad), min(grid.shape[1] - 0.5, known_c.max() + pad))
@@ -797,11 +1012,22 @@ class LiveStereoPlotter:
         self.path_line.set_data([p[1] for p in path], [p[0] for p in path])
         self.taken_line.set_data([p[1] for p in taken_path], [p[0] for p in taken_path])
         self.ax_grid.set_title(f"Occupancy grid (step {step_idx})\n{status}", fontsize=10)
-        if self.gt_free is not None:
-            self.im_err.set_data(error_map(grid, self.gt_free))
-            q = grid_quality(grid, self.gt_free)
-            self.ax_err.set_title(f"Grid vs ground truth (robot-radius C-space)\nprec={q['blocked_precision']:.2f}  "
-                                  f"false-free={q['false_free_rate']:.2f}  coverage={q['coverage']:.2f}", fontsize=10)
+        self.im_err.set_data(error_map(grid, self.gt_free))
+        q = grid_quality(grid, self.gt_free)
+        self.ax_err.set_title(f"Map errors vs. ground truth\nprec={q['blocked_precision']:.2f}  "
+                              f"false-free={q['false_free_rate']:.2f}  coverage={q['coverage']:.2f}", fontsize=10)
+        row, col = world_to_grid(self.spawn, agent["position"])
+        heading = agent["rotation"]["y"] - math.degrees(self.spawn[2])
+        shortest = path_to_root(self.gt_route, (row, col))
+        for route_line, robot_marker in zip(self.gt_paths, self.gt_robots):
+            route_line.set_data([c for r, c in shortest], [r for r, c in shortest])
+            robot_marker.set_data([col], [row])
+            robot_marker.set_marker((3, 0, -heading))
+        remaining = f"{(len(shortest) - 1) * GRID_SIZE:.2f} m remaining" if shortest else "unreachable"
+        self.ax_gt.set_title(f"Ground truth · {self.route_label.lower()}\n{remaining}", fontsize=10)
+        radius = 2.5 / GRID_SIZE
+        self.ax_local.set_xlim(col - radius, col + radius)
+        self.ax_local.set_ylim(row + radius, row - radius)
         if rgb_frame is not None:
             self.im_rgb.set_data(rgb_frame)
         if disp_frame is not None:
@@ -810,7 +1036,9 @@ class LiveStereoPlotter:
             self.ax_disp.set_title(f"SGBM disparity (black = rejected)\n{extra}", fontsize=9)
         self.fig.canvas.draw()
         self.fig.canvas.flush_events()
-        plt.pause(0.05)
+        # Process GUI events without repeatedly calling pyplot.show(), which
+        # can raise the plot window and steal focus on some backends.
+        self.fig.canvas.start_event_loop(0.05)
 
     def save(self, path="occupancy_final.png"):
         self.fig.savefig(path, dpi=140)
@@ -825,11 +1053,19 @@ class LiveStereoPlotter:
 
 if __name__ == "__main__":
     controller, occ_grid, log_odds, rob_rc, exit_rc, pitch_deg = init_environment()
-    gt = capture_gt(controller)                      # evaluation + error panel only
+    gt = capture_gt(controller)
+    exploring = NAVIGATION_MODE == "explore"
+    use_reference = NAVIGATION_MODE == "reference"
+    if use_reference:
+        # Give the navigator the destination coordinate. It plans on its stereo map.
+        exit_rc = reference_goal(gt["gt_free"], rob_rc)
+        threshold_grid(occ_grid, log_odds, {rob_rc}, rob_rc, exit_rc)
+        print(f"Targeting reference cell {exit_rc}")
 
     left0, _ = sync_stereo_rig(controller)
     stereo_mapper = ClassicalStereoMapper.from_frame(left0, pitch_deg=pitch_deg)   # pitch used only if USE_RANSAC_GROUND=False
-    plotter = LiveStereoPlotter(occ_grid, stereo_mapper.W, stereo_mapper.H, gt["gt_free"])
+    plotter = LiveStereoPlotter(occ_grid, stereo_mapper.W, stereo_mapper.H, gt, exit_rc,
+                                explore=exploring, reference=use_reference)
     TIMES.clear()
 
     local_yaw    = 0
@@ -841,24 +1077,39 @@ if __name__ == "__main__":
                                                       rob_rc, exit_rc, local_yaw)
     frames += 4; rotations += 4
     scanned = {rob_rc}
+    route = CommittedRoute()
+    exploration_complete = False
 
     for step in range(MAX_STEPS):
         steps = step + 1
-        if rob_rc == exit_rc:
+        if not exploring and rob_rc == exit_rc:
             break
+        if exploring and route.path == [rob_rc]:
+            last_disp, local_yaw = scan_all_directions_stereo(
+                controller, stereo_mapper, occ_grid, log_odds, visited_free, rob_rc, exit_rc, local_yaw)
+            frames += 4; rotations += 4
+            scanned.add(rob_rc)
+            route.path = []
+            print(f"[Step {step:03d}] Scanned frontier {rob_rc}")
         with timed("planning"):
-            move_name, path = next_move(occ_grid)
-            if move_name is None and not path:       # no path: plan on confident obstacles only (does NOT erase map)
-                strict = occ_grid.copy()
-                threshold_grid(strict, log_odds, visited_free, rob_rc, exit_rc, strict=True)
-                move_name, path = next_move(strict)
-        frame_now = controller.last_event.frame
+            path = route.plan(occ_grid, log_odds, rob_rc, exit_rc, scanned, visited_free,
+                              explore=exploring, heading=local_yaw)
+            move_name = route.next_direction()
+        if exploring and route.path == [rob_rc]:
+            continue  # scan this frontier on the next iteration
+        event = controller.last_event
         ex = stereo_mapper.last
         info = (f"RANSAC floor: pitch={ex['pitch_est']:.1f} deg, cam h={ex['cam_h_est']:.2f} m" if "pitch_est" in ex else "")
-        plotter.update(occ_grid, path, frame_now, last_disp, step,
-                       f"Robot {rob_rc} -> Goal {exit_rc} | next: {move_name}", taken_path, info)
+        target = path[-1] if path else "no path"
+        plotter.update(occ_grid, path, event.frame, last_disp, step,
+                       f"{NAVIGATION_MODE.title()}: {target} | {move_name or 'stop'}",
+                       taken_path, info, agent=event.metadata["agent"])
 
         if move_name is None:
+            if exploring:
+                exploration_complete = True
+                print(f"[Step {step}] No useful frontiers reachable in the estimated map.")
+                break
             if rob_rc not in scanned:                # stuck: one 360 scan per cell
                 last_disp, local_yaw = scan_all_directions_stereo(controller, stereo_mapper, occ_grid, log_odds,
                                                                   visited_free, rob_rc, exit_rc, local_yaw)
@@ -868,7 +1119,7 @@ if __name__ == "__main__":
             print(f"[Step {step}] No valid path found!")
             break
 
-        if MOVE_TO_YAW[move_name] != local_yaw:      # turn, LOOK, then re-plan (never move after a blind turn)
+        if MOVE_TO_YAW[move_name] != local_yaw:      # turn, observe, then check the committed step
             local_yaw = turn_toward(controller, move_name, local_yaw)
             rotations += 1
             last_disp = observe_forward(controller, stereo_mapper, occ_grid, log_odds, visited_free,
@@ -877,7 +1128,9 @@ if __name__ == "__main__":
             continue
 
         success, rob_rc, local_yaw = execute_move(controller, move_name, occ_grid, log_odds, rob_rc, exit_rc, local_yaw)
-        print(f"[Step {step:03d}] {move_name:<5} ok={str(success):<5} cell={rob_rc} steps left={len(path) - 1}")
+        remaining = str(len(path) - 1)
+        print(f"[Step {step:03d}] {move_name:<5} ok={str(success):<5} cell={rob_rc} steps left={remaining}")
+        route.moved(success)
         if success:
             moves_ok += 1
             visited_free.add(rob_rc)
@@ -889,11 +1142,20 @@ if __name__ == "__main__":
             collisions += 1
 
     threshold_grid(occ_grid, log_odds, visited_free, rob_rc, exit_rc)
-    plotter.update(occ_grid, [], controller.last_event.frame, last_disp, steps,
-                   "GOAL REACHED!" if rob_rc == exit_rc else "STOPPED (no path / step limit)", taken_path)
+    event = controller.last_event
+    plotter.update(occ_grid, [], event.frame, last_disp, steps,
+                   ("No mapped frontiers reachable" if exploration_complete else
+                    "GOAL REACHED!" if not exploring and rob_rc == exit_rc else "STEP LIMIT / NO PATH"),
+                   taken_path, agent=event.metadata["agent"])
     plotter.save("occupancy_final.png")
 
     res = score_episode(controller, gt, occ_grid, exit_rc, moves_ok, collisions, rotations, frames, steps)
+    if exploring:
+        for key in ("success", "optimal_m", "spl"):
+            res.pop(key, None)
+        res["exploration_complete"] = exploration_complete
+        res["unique_visited_cells"] = len(visited_free)
+        res["revisit_fraction"] = (1.0 - (len(visited_free) - 1) / moves_ok) if moves_ok else 0.0
     print("\n===== RESULT =====")
     for k, v in res.items():
         print(f"  {k:<26}{v:.3f}" if isinstance(v, float) else f"  {k:<26}{v}")
