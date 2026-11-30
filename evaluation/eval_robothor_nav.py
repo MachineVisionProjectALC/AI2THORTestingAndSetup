@@ -101,7 +101,6 @@ def run_scene(scene_name: str):
         frames += 4
         rotations += 4
         scanned = {rob_rc}
-        route = rt.CommittedRoute()
         stop_reason = "step_limit"
 
         for step in range(rt.MAX_STEPS):
@@ -111,8 +110,11 @@ def run_scene(scene_name: str):
                 break
 
             with rt.timed("planning"):
-                route.plan(occ_grid, log_odds, rob_rc, exit_rc, scanned, visited_free, heading=local_yaw)
-                move_name = route.next_direction()
+                move_name, path = rt.next_move(occ_grid)
+                if move_name is None and not path:
+                    strict_grid = occ_grid.copy()
+                    rt.threshold_grid(strict_grid, log_odds, visited_free, rob_rc, exit_rc, strict=True)
+                    move_name, _ = rt.next_move(strict_grid)
 
             if move_name is None:
                 if rob_rc not in scanned:
@@ -138,7 +140,6 @@ def run_scene(scene_name: str):
             success, rob_rc, local_yaw = rt.execute_move(
                 controller, move_name, occ_grid, log_odds, rob_rc, exit_rc, local_yaw
             )
-            route.moved(success)
             if success:
                 moves_ok += 1
                 visited_free.add(rob_rc)
