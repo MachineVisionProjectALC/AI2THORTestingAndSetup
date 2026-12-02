@@ -33,59 +33,103 @@ from ai2thor.controller import Controller
 # Hyperparameters / configuration parameters / constants
 
 SCENE_NAME      = "FloorPlan_Train6_5"
-GRID_SIZE       = 0.25
+GRID_SIZE       = 0.25 # default grid size
 IMG_W, IMG_H    = 640, 480      # 106.3 deg H-FOV at 90 deg V-FOV, fx=fy=240 px
 FOV             = 90.0
-BASELINE        = 0.12
-LOOK_DOWN_DEG   = 30
+BASELINE        = 0.12 # 12cm distance from robot, we want farther, but also dont want to look into a wall as it goes from right of the robot, robot radius is 0.2m
+LOOK_DOWN_DEG   = 30       # AI2-THOR's default maximum -> floor blind spot = h / tan(30+45) = 0.42 m
 CAMERA_HEIGHT   = 1.576         # ONLY used when USE_RANSAC_GROUND = False (oracle)
-MIN_RANGE       = 0.2
-MAX_RANGE       = 3.5
+# default Global camera height
+MIN_RANGE       = 0.2 # set to the robot radius
+MAX_RANGE       = 3.5           # depth errors grow larger as max_range increases
+# try increasing this number to 5 or more and see what happens
 
 GOAL_OFFSET_M   = (2.50, 1.50)  # (meters right, meters ahead) of spawn
 HALF_GRID_CELLS = 40            # 81x81 local grid (+/-10 m)
+# robot spawns in the middle of the grid
 MAX_STEPS       = 300
+# 300 steps should be enough to explore the entire map for any robothor scene
 ROBOT_RADIUS_M  = 0.20          # evaluation success radius (standard RoboTHOR PointNav)
+# ground truth reachable cells are robot-center positions (C-space)
+# configuration space in robotics is the set of all possible positions of the robot's reference point (usually its center) such that the robot does not collide with any obstacles in the environment. 
+# The robot's radius is used to determine how close the robot can get to obstacles without colliding, 
+# effectively "inflating" the obstacles by the robot's radius to create a safe navigation space for the robot's center point.
 GOAL_STOP_TOL_M       = 0.09    # continuous estimated-pose stop tolerance (safe margin inside 0.20 m)
 FINAL_APPROACH_DIST_M = 0.38    # guarantees adjacent-cell approaches trigger continuous MoveAhead (<=2 steps)
 
 # ---- ablation switches ----
-USE_CLAHE         = True
+USE_CLAHE         = True  # per-image tiles differ between L and R, so this may hurt matching
+# CLAHE went under ablation test and it seems to improve results 
+# equalization helps when walls are so similar/ blank like in RoboTHOR
+# adds more contrast to the image and makes it easier for the stereo algorithm to find correspondences between the left and right images.
+# using with StereoSGBM openCV implementation 
 USE_RANSAC_GROUND = True
+# we want RANSAC ground to eventually decouple everything from ground truth data for true SLAM system
+# right now RANSAC job is to estimate the ground plane from the stereo points, 
+# which is used to compute the height of each point above the ground.
+# in a true system with no fixed angle for turning and no fixed movement point, where robot has to estimate its own position, 
+# RANSAC will estimate pitch and roll
 
 # stereo (NUM_DISP is also auto-scaled in ClassicalStereoMapper from fx * baseline / MIN_RANGE)
+# these variables are used to configure the stereo matching algorithm and the subsequent processing of the disparity map to estimate the 3D structure of the scene.
+# NUM_DISP is the number of disparity levels to consider, 
+# BLOCK is the size of the block used for matching,
+#  MIN_TEXTURE is a threshold for texture in the image, 
+# and EPSILON_D is a parameter related to disparity noise.
+# BLOCK is 7 because it is a good compromise between accuracy and speed. 
+# A larger block size can improve matching in low-texture areas but may blur fine details,
+#  while a smaller block size can capture more detail but may be more sensitive to noise.
+# NUM_DISP was increased because it allows a closer range to be captured
+#max disparity in pixels = min (f_x * baseline/MIN_RANGE, NUM_DISP -4 pixel buffer)
+# MIN_TEXTURE strips out almost blank walls for horizontal stereo rig
+# 
+# why is epsilon_d 0.4?
+# why is min texxture mathematically?
+# why is block 7 mathematically?
+# why is num_disp mathematically? empirically?
 NUM_DISP         = 160
 BLOCK            = 7
 MIN_TEXTURE      = 5.5          # preserves faint vertical drywall seams after 7x7 box-filter
-EPSILON_D        = 0.4
+                                # window-mean |dI/dx|; tune on Train scenes, report on Val
+EPSILON_D        = 0.4          # assumed disparity noise -> height noise sigma_h(z) = z^2/(f*b) * sigma_d
 MAX_BLIND_FRAMES = 3            # abort instead of driving blind on A* if stereo fails repeatedly
 
 # ---- RANSAC ground plane (no known pitch / height) ----
 RANSAC_ITERS      = 200
-RANSAC_ROW_FRAC   = 0.5
-RANSAC_MAX_Z      = 2.8
-RANSAC_MAX_PTS    = 2000
-RANSAC_MIN_INL    = 150
-MIN_UP            = 0.75
+# this is number of iterations to do ransac, number of plane hypotheses tested
+RANSAC_ROW_FRAC   = 0.5    # candidates come from the lower half of the image, because we only care about the floor plane right now
+RANSAC_MAX_Z      = 2.8    # candidates need to be relatively close to cut out noisy far points 
+RANSAC_MAX_PTS    = 2000 # need plane fitting to stay fast, it is not super difficult to estimate ground plane 
+RANSAC_MIN_INL    = 150  # minimum inlier count to accept a plane, stops from fitting a floor plane to flat surface like a table/chair
+MIN_UP            = 0.75   # floor normal must be mostly along camera-up (camera tilted down < ~40 deg).
+                           # Loose design prior: it rejects wall planes, it does not give the exact pitch.
+# explain trig?
 HEIGHT_RANGE      = (0.55, 1.30)  # keeps RANSAC on the floor instead of tables/sofas (~0.87 m nominal)
-PLANE_GATE_DEG    = 5.0
-PLANE_GATE_M      = 0.15
-PLANE_EMA         = 0.3
+# plausible camera height [m] for an accepted plane, plane equation n p + d = 0, d is perpendicular distance from camera origin to plane/camera height
+#rejects high counters under the lens, or too far away
+PLANE_GATE_DEG    = 5.0    # camera mount is rigid -> floor plane in camera coords is constant across frames;
+PLANE_GATE_M      = 0.15   # fits are blended (EMA)/exponential moving average if consistent, ignored if not (reset after 10 in a row)
+PLANE_EMA         = 0.3 #ema= exponential moving average
 
 # ---- point classification (heights above the estimated floor plane) ----
 OBS_MIN_H        = 0.07         # catches baseboards along blank drywall corridors
+# object minimum height to be detected ~ 2.8 inches
+# note this assumes the floors are clear. (they are in RoboTHOR)
 OBS_MAX_H        = 1.50
+# object maximum height to be detected ~ 1.5 meters
 OBS_MAX_Z        = 2.80         # soft obstacle range (far hits cap < L_STRICT so doorways can reopen)
 OBS_STRICT_MAX_Z = 1.80         # only crisp near/mid-range obstacle hits can lock >= L_STRICT
 FLOOR_MAX_Z      = 1.80         # keeps floor depth sigma <= 0.045 m at 640x480
 OBS_CSPACE_R     = 0.16         # metric C-space margin radius (capped below L_STRICT)
 OBS_CSPACE_MAX_Z = 1.60         # apply C-space margin only to crisp close-range obstacle hits
-K_OBS            = 3.0
-AREA_OBS_M2      = 0.004
-AREA_FLOOR_M2    = 0.006
+K_OBS            = 3.0          # obstacle: h > K_OBS*sigma_h
+# K_FLOOR is unused
+AREA_OBS_M2      = 0.004        # observed obstacle surface per cell (~6% of a cell) -> counts as a hit
+AREA_FLOOR_M2    = 0.006        # observed floor per cell (~10% of a cell) -> counts as seen floor
 
 # Bayesian log-odds inverse sensor model (Thrun ch. 9), updated once per cell per frame
 def _logit(p): return math.log(p / (1.0 - p))
+# use logit to represent probabilities
 P_HIT, P_FLOOR, P_CLAMP = 0.72, 0.36, 0.97
 P_OCC_THR, P_FREE_THR, P_STRICT = 0.80, 0.37, 0.95   # 2 hits -> L_OCC, 4 hits -> L_STRICT, 1 floor view -> L_FREE
 L_HIT, L_FLOOR = _logit(P_HIT), _logit(P_FLOOR)
@@ -109,17 +153,20 @@ CARDINAL_MOVES = {
 MOVE_TO_YAW = {"up": 0, "right": 90, "down": 180, "left": 270}
 TURN_SEGMENT_DEG = 30.0   # small turns preserve overlap with a 90-degree vertical FOV
 YAW_ALIGN_TOL_DEG = 2.5   # shared tolerance across planner, turn_toward, and panorama scan
-MOVE_NOISE_SIGMA_M = 0.02
-TURN_NOISE_SIGMA_DEG = 2.0
+MOVE_NOISE_SIGMA_M = 0.02     # physical translation noise std per MoveAhead
+TURN_NOISE_SIGMA_DEG = 2.0    # physical rotation noise std per turn segment
 # Physical turn noise RNG (the estimator never reads this draw).
 TURN_ACTION_RNG = np.random.default_rng(2026)
 # Innovation gates matched to physical noise (sigma_t=0.02 m, sigma_r=2.0 deg) plus VO measurement noise.
+# "Innovation" = disagreement between what VO measured and what odometry predicted.
 VO_MAX_TRANSLATION_INNOVATION_M = 0.12
 VO_MAX_TURN_TRANSLATION_M = 0.20
 VO_MAX_ROTATION_INNOVATION_DEG = 8.0
-VO_MAX_VERTICAL_MOTION_M = 0.12
+VO_MAX_VERTICAL_MOTION_M = 0.12     # the robot drives on a flat floor, so big vertical VO motion = bad estimate
 
-TIMES = defaultdict(list)
+TIMES = defaultdict(list)   # stage -> seconds per call (plain perf_counter; 
+#add torch.cuda.synchronize() on the DL side)
+# dictionary that maps stage name to list of durations in seconds, one entry for every call
 
 
 @contextmanager
@@ -129,6 +176,8 @@ def timed(stage):
         yield
     finally:
         TIMES[stage].append(time.perf_counter() - t0)
+# this records how long each stage of the pipeline takes
+# this allows us to report times at the end and compare/contrast with a deep learning approach
 
 
 def goal_xy(exit_rc):
@@ -138,6 +187,7 @@ def goal_xy(exit_rc):
 
 
 def goal_distance(pose, exit_rc):
+    # straight-line distance from the ESTIMATED pose to the goal center
     gx, gz = goal_xy(exit_rc)
     return math.hypot(gx - pose.x, gz - pose.z)
 
@@ -147,6 +197,10 @@ def at_estimated_goal(pose, exit_rc, tol_m=GOAL_STOP_TOL_M):
 
 
 # Robot stereo (dual ThirdPartyCamera rig locked to agent pose to prevent FirstPersonCharacter desync)
+# Rig is our fixed arrangement of cameras: one at robot face, other 0.12m right of robot face
+# We take stereo shot from both cameras 
+# Horizontal stereo pair only
+# right camera is shifted baseline=0.12
 
 def sync_stereo_rig(controller: Controller, baseline: float = BASELINE):
     meta = controller.last_event.metadata
@@ -157,6 +211,7 @@ def sync_stereo_rig(controller: Controller, baseline: float = BASELINE):
 
     if rig is not None:
         pos = ag["position"]
+        # forward / right unit vectors in world x/z; the rig is re-posed from the agent pose every frame
         fwd_x, fwd_z = math.sin(yaw_rad), math.cos(yaw_rad)
         rgt_x, rgt_z = math.cos(yaw_rad), -math.sin(yaw_rad)
         lx = pos["x"] + rig["fwd_off"] * fwd_x
@@ -202,10 +257,15 @@ def sync_stereo_rig(controller: Controller, baseline: float = BASELINE):
         left, right = frames[left_id], frames[right_id]
     else:
         # Backward-compatible fallback if an external harness constructed a single-camera controller
+        #metadata dictionary from last simulator event contains camera position,rotation, camera pitch in degrees (horizon)
+        # yaw_rad = yaw converted to radians
+        # rx and rz are right camera's world x and z
+        # event = simulator response containing both rendered images (camera 1 and 2)
         cam_pos = meta["cameraPosition"]
         horizon = ag.get("cameraHorizon", 0.0)
         rx = cam_pos["x"] + baseline * math.cos(yaw_rad)
         rz = cam_pos["z"] - baseline * math.sin(yaw_rad)
+        # cam pos y stays the same (horizntal stereo pair)
         with timed("capture"):
             event = controller.step(
                 action="UpdateThirdPartyCamera",
@@ -249,6 +309,7 @@ def recover_sim_camera(controller: Controller, target_horizon: float = LOOK_DOWN
             pass
 
 
+#initializes the controller and camera position
 def init_environment(render_depth=False):
     if TURN_SEGMENT_DEG <= 0.0 or TURN_SEGMENT_DEG >= FOV:
         raise ValueError("TURN_SEGMENT_DEG must be positive and strictly smaller than camera FOV")
@@ -257,8 +318,9 @@ def init_environment(render_depth=False):
         snapToGrid=False,
         movementGaussianSigma=MOVE_NOISE_SIGMA_M,
         rotateStepDegrees=90.0,
-        rotateGaussianSigma=0.0,
+        rotateGaussianSigma=0.0,   # turn noise is injected in Python (rotate_one_segment) so we control the RNG
         renderDepthImage=render_depth,
+        # only for the optional depth-error check; slows the simulator
         width=IMG_W, height=IMG_H, fieldOfView=FOV,
     )
 
@@ -314,26 +376,37 @@ def init_environment(render_depth=False):
         "right_id": 1,
     }
 
+#MAP SETUP
     size = 2 * HALF_GRID_CELLS + 1
+    # +1 is the center cell the robot is in 
     grid     = np.full((size, size), UNKNOWN_CELL, dtype=int)
+    # occupancy grid
     log_odds = np.zeros((size, size), dtype=np.float32)
+    # separate grid for log odds of ever cell in occupancy grid
     rob_rc = (HALF_GRID_CELLS, HALF_GRID_CELLS)
+    # robot row and column set to the grid center
     goal_dx, goal_dz = GOAL_OFFSET_M
+    # goal offset for testing in this file
     exit_rc = (int(np.clip(HALF_GRID_CELLS - round(goal_dz / GRID_SIZE), 1, size - 2)),
                int(np.clip(HALF_GRID_CELLS + round(goal_dx / GRID_SIZE), 1, size - 2)))
+    # exit row and column converted from offset + robot postion 
+    #np.clip keeps this inside grid 
     log_odds[rob_rc] = VISIT_LOCK
+    #start cell is a known free cell, cell has been visited so it is locked in log odds terms
     grid[exit_rc] = EXIT_LOCATION
     grid[rob_rc]  = ROBOT_LOCATION
     return controller, grid, log_odds, rob_rc, exit_rc, float(horizon)
 
 
+# converts continuous log odds into labels for the A* planner/grid
 def threshold_grid(grid, log_odds, visited_free, rob_rc, exit_rc, strict=False):
     """Discrete planning grid from log-odds. strict=True: blocked only if very confident."""
+    # prevents false blockages (orange)
     rows, cols = grid.shape
-    grid[:] = UNKNOWN_CELL
-    grid[log_odds <= L_FREE] = FREE_CELL
+    grid[:] = UNKNOWN_CELL # all Occupancy grid cells unknown at start
+    grid[log_odds <= L_FREE] = FREE_CELL # confident for free and blocked cells
     grid[log_odds >= (L_STRICT if strict else L_OCC)] = BLOCKED_CELL
-    if visited_free:
+    if visited_free: # if the robot has stood on somewhere without collision it's free
         safe_visited = [
             (r, c) for (r, c) in visited_free
             if 0 <= r < rows and 0 <= c < cols and log_odds[r, c] < BUMP_LOCK
@@ -348,24 +421,45 @@ def threshold_grid(grid, log_odds, visited_free, rob_rc, exit_rc, strict=False):
 # Geometry Primitives
 
 def ransac_plane(P, sig, rng):
-    i = rng.integers(0, len(P), (RANSAC_ITERS, 3))
+    # use RANSAC to estimate the floor plane
+    # Guess plane from 3 random points, count inliers near it, repeat and keep best guess
+    #Refit using guess's inliers
+    # using the floor plane we can then know how high 3D points are later, without ground truth height
+    #plane is n . p + d = 0, n is unit normal, d is scalar
+    # point p, n . p + d is its signed distance from the plane
+    # if n points up it's points height above the plane
+    # at camera origin height is just d (camera height)
+    # tilt of n away tells camera pitch
+    i = rng.integers(0, len(P), (RANSAC_ITERS, 3)) # generate with set seed
+    # generate 200 possible 
     nrm = np.cross(P[i[:, 1]] - P[i[:, 0]], P[i[:, 2]] - P[i[:, 0]])
+    # for each of 200 trials, take 3 random point indices
     ln = np.linalg.norm(nrm, axis=1)
+    # for each trial, take cross product (plane normal)
+    # ln is each normal's length
     nrm /= np.maximum(ln, 1e-9)[:, None]
     nrm *= np.where(nrm[:, 1] < 0, -1.0, 1.0)[:, None]
+    # makes every normal point up so the sign of n . p + d means above or below
     off = -np.einsum("ij,ij->i", nrm, P[i[:, 0]])
+    # solves for d = -np, n.p + d = 0
     tol = 0.02 + 0.5 * sig
-    dist = np.abs(P @ nrm.T + off)
+    # inlier tolerance per point is 2cm baseline plus 1/2 expected noise of the point
+    # this allows far away points with larger values of expected noise to be farther from plane and still count
+    dist = np.abs(P @ nrm.T + off)                                           # (N, iters) every point against every candidate plane
     score = (dist < tol[:, None]).sum(0) * ((ln > 1e-6) & (nrm[:, 1] >= MIN_UP))
+    # marks inliers per point per hypothesis then counts them per hypothetical plane, also zero bad hypothesis with small length or tilted too much
     k = int(np.argmax(score))
+    # pick best hypothetical plane if we can
     if score[k] < RANSAC_MIN_INL:
         return None
-    inl = P[dist[:, k] < tol]
-    ctr = inl.mean(0)
-    n = np.linalg.svd(inl - ctr, full_matrices=False)[2][-1]
-    n = n if n[1] >= 0 else -n
-    d = float(-n @ ctr)
+    inl = P[dist[:, k] < tol] # refit using all the plane's inliers
+    ctr = inl.mean(0) # subtract the centroid
+    n = np.linalg.svd(inl - ctr, full_matrices=False)[2][-1] # take SVD, right singular vector with smallest singular value is plane normal
+    # this is best fit 
+    n = n if n[1] >= 0 else -n # re orient upward
+    d = float(-n @ ctr) # plane passes thru centroid
     ok = n[1] >= MIN_UP and HEIGHT_RANGE[0] <= d <= HEIGHT_RANGE[1]
+    # sanity check if angle is floor like and camera height is valid
     return (n, d) if ok else None
 
 
@@ -375,28 +469,43 @@ class ClassicalStereoMapper:
     def __init__(self, src_w: int, src_h: int, pitch_deg=None, fov=FOV,
                  baseline=BASELINE, cam_fwd_off=None, seed=0):
         """pitch_deg is used ONLY if USE_RANSAC_GROUND is False (oracle plane)."""
+        # right now we use the RANSAC plane and will in the future so this is deprecated  can be remvoed
         self.H, self.W = src_h, src_w
         self.baseline = baseline
-        self.cam_fwd_off = None if cam_fwd_off is None else float(cam_fwd_off)
+        self.cam_fwd_off = None if cam_fwd_off is None else float(cam_fwd_off)   # camera is mounted this far ahead of the robot center
         self.oracle_pitch = pitch_deg
         self.fy = (self.H / 2.0) / math.tan(math.radians(fov) / 2.0)
+        # focal length in pixels
         self.fx = self.fy
+        # fx = fy because the pixels are square
         self.cx, self.cy = self.W / 2.0, self.H / 2.0
+        # image center = principal point
         self.fb = self.fx * baseline
+        # focal length times baseline, converts pixel disparity into depth
+        # point at depth z appears in different columns in L and R images, col difference is disparity d
+        # d = f * b / z --> z = fb/d
 
         # Auto-scale disparity range and speckle filter to resolution so close walls never clip
         self.num_disp = int(math.ceil((self.fb / MIN_RANGE + 4.0) / 16.0)) * 16
         self.d_lo = self.fb / MAX_RANGE
         self.d_hi = min(self.fb / MIN_RANGE, self.num_disp - 4)
-        self.rng = np.random.default_rng(seed)
-        self.plane, self.bad_fits = None, 0
-        self.blind_frames = 0
-        self.frozen_frames = 0
+        # disparity limits to search with SGBM
+        self.rng = np.random.default_rng(seed) # allows us to reproduce RANSAC with set seed
+        self.plane, self.bad_fits = None, 0 # smoothed floor plane 
+        self.blind_frames = 0        # consecutive frames where stereo failed
+        self.frozen_frames = 0       # consecutive pixel-identical frames despite physical motion
         self._prev_rgb_left = None
-        self.last = {}
+        self.last = {}                                    # diagnostics of the last frame (shown in the plot title)
 
         scale2 = (self.H / 300.0) ** 2
         self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        # run CLAHE algorithm, brings out texture in low contrast regions like blank walls
+        #allows sgbm to find more reliable matches
+        # we tested this with ablation and it improved significantly results
+        # divide image into tiles
+        # analyze each tile's histogram
+        #capping contrast. here we use a value of 2 which works for natural images
+        # image divided into 64 tiles
         self.sgbm = cv2.StereoSGBM_create(
             minDisparity=0, numDisparities=self.num_disp, blockSize=BLOCK,
             P1=8 * 3 * BLOCK ** 2, P2=32 * 3 * BLOCK ** 2,
@@ -404,93 +513,170 @@ class ClassicalStereoMapper:
             speckleWindowSize=int(round(100 * scale2)), speckleRange=1,
             mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY,
         )
+        # Semi Global Matching (with Block)
+        #StereoSGBM is OpenCV's implementation of Hirschmüller's original SGM algorithm
+        #The original algorithm uses pixel-wise aggregation cost, 
+        # while StereoSGBM allows matching blocks. If the block size is set to 1,
+        #  it's the same as working on pixels
+        # here we use a block size greater than 1
+        #https://docs.opencv.org/3.4.1/d2/d85/classcv_1_1StereoSGBM.html
+        # mindisparity=0 - minimum possible horizontal pixel shift is 0
+        # numdisparities = NUM_DISP, positive and divisible by 16, tune this
+        # blocksize= block- square mathcing window for SGBM, odd number typically 3 to 11
+        # P1 is penalty applied when neighboring pixel disparity changes by +=1 pixel
+        #P2 is penalty applied when disparity jumps by more than 1 pixel 
+        # disp12MaxDiff is the max allowed distance in integer pixels in the left right consistency check
+        # SGBM computes disparity L to R and R to L, they have to agree by +- 1 pixel
+        #uniquenessRatio	Margin in percentage by which the best (minimum) computed cost function value should "win" the second best value to consider the found match correct. Normally, a value within the 5-15 range is good enough.
+        #speckleWindowSize	Maximum size of smooth disparity regions to consider their noise speckles and invalidate. Set it to 0 to disable speckle filtering. Otherwise, set it somewhere in the 50-200 range.
+        #speckleRange	Maximum disparity variation within each connected component. If you do speckle filtering, set the parameter to a positive value, it will be implicitly multiplied by 16. Normally, 1 or 2 is good enough.
+        # 3 channel RGB input image
 
-    @classmethod
+
+
+    @classmethod # reads height and width from image
     def from_frame(cls, frame: np.ndarray, **kw):
         h, w = frame.shape[:2]
         return cls(src_w=w, src_h=h, **kw)
+
+    # disparity
+    # converts RGB to LAB (luminance, and a and b channels, a is green red and b is blue yellow)
+    # https://stackoverflow.com/questions/25008458/how-to-apply-clahe-on-rgb-color-images
 
     def _prep(self, rgb):
         lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
         if USE_CLAHE:
             lab[:, :, 0] = self.clahe.apply(lab[:, :, 0])
         return lab
+    # allows for CLAHE to work better, split brightness from color
+
+    #
+    # can't match the first NUM_DISP columns since pixel at column x looks at col x-d in right image
 
     def compute_clean_disparity(self, img_l, img_r):
+        # OpenCV leaves the left NUM_DISP columns of the left-referenced map invalid; padding recovers them
+        # (far points at the left edge have small disparity and match fine).
         pad = self.num_disp
         L = cv2.copyMakeBorder(img_l, 0, 0, pad, 0, cv2.BORDER_REPLICATE)
         R = cv2.copyMakeBorder(img_r, 0, 0, pad, 0, cv2.BORDER_REPLICATE)
         d = self.sgbm.compute(L, R)[:, pad:].astype(np.float32) / 16.0
+        # we divide by 16 since SGBM returns fixed point disparity with 4 fractional bits
+        # a horizontal baseline only constrains horizontal gradients -> gate on window-mean |dI/dx|
         gx = np.abs(cv2.Sobel(img_l, cv2.CV_32F, 1, 0, ksize=3)).max(axis=2)
+        # dispairty code gates on horizontal gradients, not vertical ones
+        # this code means: 
+        # horizontal baseline matches features along rows only
+        # .max(axis=2) takes the strongest channel, boxFilter averages over 7x7 window
+        #blank wall regions dont have a horizontal gradient so they get rejected
+        # then we keep pixel if disparity is within the disparity range and texture exists
+        #https://docs.opencv.org/4.13.0/d4/d86/group__imgproc__filter.html
         tex = cv2.boxFilter(gx, -1, (BLOCK, BLOCK))
         tex_ok = tex >= MIN_TEXTURE
-        self.last["tex_frac"] = float(tex_ok.mean())
+        self.last["tex_frac"] = float(tex_ok.mean())          # fraction of textured pixels (used by the stereo watchdog)
         # Count valid matches BEFORE upper d_hi clip so nose-to-wall frames don't trip watchdog
         self.last["raw_valid_pts"] = int(((d >= self.d_lo) & tex_ok).sum())
         ok = (d >= self.d_lo) & (d <= self.d_hi) & tex_ok
         return np.where(ok, d, 0.0).astype(np.float32)
 
+    # geometry, back projection
+    # calculate camera coordinates, X, Y, Z relative to camera
+    #z = fb/d, d is disparity, fb = 18
+    # d=18 is at 1m, d=9 is at 2m
+    # u and v are pinhole camera model, projecting 3d point
+    #u-cx is pixels point is to right of image center, negative = left of center
+    #/fx converts pixels to a ratio
+    # multiply by z to scale angle by distance to get meters
     def points(self, disp):
         v, u = np.nonzero(disp > 0)
         z = self.fb / disp[v, u].astype(np.float64)
         k = (z >= MIN_RANGE) & (z <= MAX_RANGE)
+        # filter points by min range and max range
         u, v, z = u[k], v[k], z[k]
-        pts = np.stack([(u - self.cx) * z / self.fx, -(v - self.cy) * z / self.fy, z], axis=1)
+        pts = np.stack([(u - self.cx) * z / self.fx, -(v - self.cy) * z / self.fy, z], axis=1)  # x right, y up, z fwd
         return pts, z, v
+    # return z and pixel row v, need row for RANSAC to restrict to lower half of image for floor plane
 
     def estimate_ground(self, pts, z, v, sig):
-        if not USE_RANSAC_GROUND:
+        #z is depth of each point in meters
+        #v is image row of each point
+        #sig is estimated depth noise per point in meters
+        #Output:
+        # n is the floor plane unit normal
+        # d is the plane offset/camera height above floor in meters
+        if not USE_RANSAC_GROUND:                                   # oracle: known pitch + known height
             p = math.radians(self.oracle_pitch)
             return np.array([0.0, math.cos(p), -math.sin(p)]), CAMERA_HEIGHT
         cand = np.flatnonzero((v >= RANSAC_ROW_FRAC * self.H) & (z <= RANSAC_MAX_Z))
+        # cand are points in lower half of image and within RANSAC_MAX_Z
+        # subsample to 2000 points
         fit = None
         if len(cand) >= RANSAC_MIN_INL:
             if len(cand) > RANSAC_MAX_PTS:
                 cand = self.rng.choice(cand, RANSAC_MAX_PTS, replace=False)
             fit = ransac_plane(pts[cand], sig[cand], self.rng)
+            # fit with ransac plane
         self.last["ransac_ok"] = fit is not None
         if fit is not None:
             if self.plane is None:
                 self.plane = fit
+                # accept first fit as is
             else:
+                # ignore inconsistent fits, but after 10 in a row replace the plane
+                # prevents first one from being wrong one
+
                 n0, d0 = self.plane
                 ang = math.degrees(math.acos(float(np.clip(fit[0] @ n0, -1, 1))))
                 if ang < PLANE_GATE_DEG and abs(fit[1] - d0) < PLANE_GATE_M:
+
                     n1 = (1 - PLANE_EMA) * n0 + PLANE_EMA * fit[0]
                     self.plane, self.bad_fits = (n1 / np.linalg.norm(n1), (1 - PLANE_EMA) * d0 + PLANE_EMA * fit[1]), 0
                 else:
                     self.bad_fits += 1
                     if self.bad_fits >= 10:
                         self.plane, self.bad_fits = fit, 0
-        return self.plane
+        return self.plane                                           # None until the first successful fit
 
     def extract_points_and_plane(self, disp):
         """Run back-projection and RANSAC floor estimation once per frame."""
         pts, z, v = self.points(disp)
         self.last["n_points"] = len(pts)
         if len(pts) < 50:
+            # if fewer than 50 points, skip the frame
             return None
         sig = z ** 2 / self.fb * EPSILON_D
+        # stereo error
         plane = self.estimate_ground(pts, z, v, sig)
-        if plane is None:
+        if plane is None:                                       # no floor model yet -> skip, never guess
             return None
         n, d = plane
         pitch_est = math.degrees(math.atan2(-n[2], n[1]))
         self.last.update(pitch_est=pitch_est, cam_h_est=d)
         return pts, z, sig, n, d, pitch_est
 
+    # camera frame to map frame
+    # undo downward tilt, then use R and t (rotate / translate) into self tracked local world frame
     def to_local(self, pts, pitch_deg, yaw_deg, rob_xz):
         p, a = math.radians(pitch_deg), math.radians(yaw_deg)
+        # pitch and yaw
         fwd_off = 0.0 if self.cam_fwd_off is None else self.cam_fwd_off
-        z_h = pts[:, 1] * math.sin(p) + pts[:, 2] * math.cos(p) + fwd_off
+        z_h = pts[:, 1] * math.sin(p) + pts[:, 2] * math.cos(p) + fwd_off   # + camera's forward offset from robot center
         x_l = pts[:, 0]
         return (rob_xz[0] + x_l * math.cos(a) + z_h * math.sin(a),
                 rob_xz[1] - x_l * math.sin(a) + z_h * math.cos(a))
 
-    def cell_evidence(self, grid_shape, x, zl, h, z, sig):
+    def cell_evidence(self, grid_shape, x, zl, h, z, sig): # Complex function with a lot of tuned variables
+        # for each cell, did the frame see an obstacle, or did it see floor
+        # range invariant
         rows, cols = grid_shape
         w = (z / self.fx) ** 2
+        # w is the physical area one pixel covers at depth z
+        # evidence is independent of range
+        # weight by area instead of counting pixels to make far surfaces important in calculation
         obs = (h >= np.maximum(OBS_MIN_H, K_OBS * sig)) & (h <= OBS_MAX_H) & (z <= OBS_MAX_Z)
+        # height above the floor between max (OBS_MIN_H, 3 * sigma) and 1.5 m
+        # far floor points measured too high not trusted as an obstacle
+        # upper bound ignores high up points
+        # floor = height within -0.08 to 0.05m and z <= FLOOR_MAX_Z, only claim at close range
         flr = (h >= -0.08) & (h <= 0.05) & (z <= FLOOR_MAX_Z)
 
         def bin_round(mask):
@@ -499,9 +685,20 @@ class ClassicalStereoMapper:
                 return np.zeros((rows, cols), dtype=np.float64)
             r = np.round(HALF_GRID_CELLS - zm / GRID_SIZE).astype(int)
             c = np.round(HALF_GRID_CELLS + xm / GRID_SIZE).astype(int)
+            # which cell does each point land in
             ok = (r >= 0) & (r < rows) & (c >= 0) & (c < cols)
+            #x and zl are the points metric positions in the local map frame
+            # divide by 0.25 to convert to cell units (grid_size=0.25)
+            # add half-grid_cells to shift origin to grid center
+            # rounding picks cell
+            # row has a minus bc rows increase downward in an array while forward is up on the map
+            # ok throws away anything off the occupancy grid
             if not np.any(ok):
                 return np.zeros((rows, cols), dtype=np.float64)
+            # sum area per cell, flattening row col into one integer per point, np.bincount(indices,weights) adds up weights
+            # for every point that shares an index
+            # minlength=rows*cols lets output cover every cell
+            # .reshape turns back into grid
             return np.bincount(r[ok] * cols + c[ok], wm[ok], minlength=rows * cols).reshape(rows, cols)
 
         # Only close, crisp obstacle hits (z <= OBS_STRICT_MAX_Z) may lock >= L_STRICT
@@ -536,19 +733,25 @@ class ClassicalStereoMapper:
         a_flr = bin_round(flr)
         hit_strict = a_strict >= AREA_OBS_M2
         hit_soft = (a_total >= AREA_OBS_M2) & ~hit_strict
+        # hit requires obstacle surface, and floor requires enough floor surface and almost no obstacle surface
+        # cell with chair leg in it shouldn't be declared free just because floor around it is visible
         floor = (a_flr >= AREA_FLOOR_M2) & (a_total < 0.5 * AREA_OBS_M2)
         return hit_strict, hit_soft, floor
 
+    # update grid
     def update_grid_from_disparity(self, grid, log_odds, visited_free, rob_rc, exit_rc, local_yaw,
                                    disp, pose_xz=None, pose_yaw_deg=None, precomputed=None):
-        """Method-agnostic part: any disparity map (0 = invalid) -> log-odds."""
+        """Method-agnostic part: any disparity map (0 = invalid) -> log-odds.
+        The RAFT side can call this directly."""
         with timed("mapping"):
             extracted = precomputed if precomputed is not None else self.extract_points_and_plane(disp)
             if extracted is None:
                 return
             pts, z, sig, n, d, pitch_est = extracted
             h = pts @ n + d
+            # get the plane then h = pts @ n + d
 
+            # robot metric position: the continuous fused pose if given, else the cell center
             rob_xz = pose_xz if pose_xz is not None else (
                 (rob_rc[1] - HALF_GRID_CELLS) * GRID_SIZE,
                 (HALF_GRID_CELLS - rob_rc[0]) * GRID_SIZE,
@@ -556,8 +759,10 @@ class ClassicalStereoMapper:
             map_yaw_deg = local_yaw if pose_yaw_deg is None else pose_yaw_deg
             x, zl = self.to_local(pts, pitch_est, map_yaw_deg, rob_xz)
             hit_strict, hit_soft, floor = self.cell_evidence(grid.shape, x, zl, h, z, sig)
-
-            mutable = log_odds < BUMP_LOCK
+            # project points to the map, and get hit / floor
+            # mutable: cells vision is not allowed to change are cells with collisions, robot cell, goal,
+            # and cells robot drove on
+            mutable = log_odds < BUMP_LOCK                          # collisions are final
             mutable[rob_rc] = mutable[exit_rc] = False
             if visited_free:
                 vr, vc = zip(*visited_free)
@@ -568,11 +773,15 @@ class ClassicalStereoMapper:
             # normal A* keeps clearance while strict=True and floor observations can reopen smeared doorways.
             margin_cap = L_STRICT - 0.15
             log_odds[floor & mutable & ~hit_strict & ~hit_soft & (log_odds < L_STRICT)] += L_FLOOR
+            #add log odds evidence
+
+            # pass previously confirmed obstacles so rays stop instead of erasing them
             log_odds[hit_strict & mutable] += L_HIT
             soft_idx = hit_soft & mutable & (log_odds < margin_cap)
             log_odds[soft_idx] = np.minimum(log_odds[soft_idx] + L_HIT, margin_cap)
 
             log_odds[mutable] = np.clip(log_odds[mutable], -L_MAX, L_MAX)
+            # clip to L_MAX, then re threshold and update grid
             threshold_grid(grid, log_odds, visited_free, rob_rc, exit_rc)
 
     def update_grid_from_stereo(self, grid, log_odds, visited_free, rob_rc, exit_rc, local_yaw,
@@ -584,6 +793,7 @@ class ClassicalStereoMapper:
             pose_xz=pose_xz, pose_yaw_deg=pose_yaw_deg,
         )
         return disp
+    # updates grid
 
 
 def stereo_is_broken(mapper, rgb_left, disp):
@@ -622,48 +832,63 @@ def observe_forward(controller, mapper, grid, log_odds, visited_free, rob_rc, ex
         pose_xz=pose_xz, pose_yaw_deg=pose_yaw_deg,
     )
     return pair[0], disp
+# look once, reposition right camera, return L and R RGB images from current pose
+# then run pipeline on that pair, disparity between images, disparity points, floor plane calc,
+# cell evidence, log odds update, re threshold 
+# returns left RGB and disparity map for plot
 
 
 # A* algorithm, 4 way movement, Manhattan distance, soft obstacle clearance
-def next_move(grid: np.ndarray):
+def next_move(grid: np.ndarray):  # the robot size is 1x1 so we can treat it as a point in the grid
     rows, cols = grid.shape
     robot_pts = np.argwhere(grid == ROBOT_LOCATION)
     exit_pts  = np.argwhere(grid == EXIT_LOCATION)
     if robot_pts.size == 0 or exit_pts.size == 0:
-        return None, []
+        return None, []  # we return none for no path
     start, goal = tuple(int(v) for v in robot_pts[0]), tuple(int(v) for v in exit_pts[0])
 
+    # soft clearance: discourages hugging walls on a 0.25 m grid without hard-blocking 0.5 m doorways
     near_blocked = cv2.dilate((grid == BLOCKED_CELL).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
     heuristic = lambda p: abs(p[0] - goal[0]) + abs(p[1] - goal[1])
-    pq = [(heuristic(start), 0.0, start)]
-    cost_to_reach, came_from = {start: 0.0}, {}
+  # heuristic is h(n) = Manhattan distance from the current cell to the exit cell
+    # heuristic can never overestimate the cost to reach the goal, so we use Manhattan distance
+    pq = [(heuristic(start), 0.0, start)]  # priority queue is a list of tuples (estimated total cost, cost to reach, coordinate)
+    cost_to_reach, came_from = {start: 0.0}, {}  # cost_to_reach is a dictionary that maps coordinates to the cost to reach that coordinate from the start coordinate
+    # came_from is a dictionary that maps coordinates to the coordinate that we came from to reach that coordinate
     while pq:
-        _, g_cost, curr = heapq.heappop(pq)
-        if curr == goal:
+        _, g_cost, curr = heapq.heappop(pq)  # pop the coordinate with the lowest estimated total cost from the priority queue
+        # the first variable is the estimated total cost, we don't need it
+        if curr == goal:  # we have reached the exit, reconstruct the path
             path = [curr]
-            while path[-1] != start:
+            while path[-1] != start:  # reconstruct the path by following the came_from dictionary from the exit to the start
                 path.append(came_from[path[-1]])
             path.reverse()
-            if len(path) < 2:
+            if len(path) < 2:  # if the path is only 1 step long, we are already at the exit, so there is no next move
                 return None, path
-            delta = (path[1][0] - start[0], path[1][1] - start[1])
+            delta = (path[1][0] - start[0], path[1][1] - start[1])  # here we calculate the delta between the first step and the start coordinate to determine the move name
+            # the name of the move is used to turn the robot in the right direction to reach the exit
             return next(k for k, v in CARDINAL_MOVES.items() if v == delta), path
-        if g_cost > cost_to_reach[curr]:
+        if g_cost > cost_to_reach[curr]:  # there exists a better path, skip this one
             continue
-        for dr, dc in CARDINAL_MOVES.values():
+        for dr, dc in CARDINAL_MOVES.values():   # calculate the neighbor coordinate by adding the delta to the current coordinate
             nb = (curr[0] + dr, curr[1] + dc)
             if not (0 <= nb[0] < rows and 0 <= nb[1] < cols) or grid[nb] == BLOCKED_CELL:
-                continue
+                continue  # check if the neighbor coordinate is within the grid bounds and not blocked
             # Keep free-near-wall (1.60) strictly cheaper than unknown (2.20) so A*
             # stays inside mapped corridors instead of cutting into blank-wall gaps.
             step = 2.20 if grid[nb] == UNKNOWN_CELL else 1.0
             if near_blocked[nb] and nb != goal:
-                step += 0.60
+                step += 0.60  # calculate the cost to reach the neighbor coordinate
+            # larger cost (2.20 instead of 1.0) is used if the neighbor cell is unknown, to encourage exploration of known free cells first
+              # additional penalty (+0.60) is added if the cell is adjacent to a blocked cell (unless it is the goal)
             if g_cost + step < cost_to_reach.get(nb, float("inf")):
+                 # if the tentative cost to reach the neighbor coordinate is less than the previously recorded cost, update the cost and path
+                 # we push the neighbor coordinate onto the priority queue with its estimated total cost and tentative cost
+                # priority queue is a min-heap, so the coordinate with the lowest estimated total cost will be popped first
                 cost_to_reach[nb] = g_cost + step
                 came_from[nb] = curr
                 heapq.heappush(pq, (g_cost + step + heuristic(nb), g_cost + step, nb))
-    return None, []
+    return None, [] # the function returns None if there is no path to the exit, and an empty list for the path
 
 
 # Self-Tracked Motion Execution
@@ -675,14 +900,16 @@ def rotate_one_segment(controller, direction, nominal_degrees=None):
         raise ValueError(f"direction must be -1 or +1, got {direction!r}")
 
     if nominal_degrees is None:
+        # full segment: sample the physical turn from N(30, sigma), clipped to +-3 sigma and below the FOV
         lo = max(1.0, TURN_SEGMENT_DEG - 3.0 * TURN_NOISE_SIGMA_DEG)
         hi = min(FOV - 5.0, TURN_SEGMENT_DEG + 3.0 * TURN_NOISE_SIGMA_DEG)
         requested_degrees = float(np.clip(
             TURN_ACTION_RNG.normal(TURN_SEGMENT_DEG, TURN_NOISE_SIGMA_DEG), lo, hi
         ))
     else:
-        requested_degrees = float(abs(nominal_degrees))
+        requested_degrees = float(abs(nominal_degrees))   # explicit (final alignment) turn
 
+    # every segment must stay well inside the FOV so consecutive frames overlap for VO
     if not (0.0 < requested_degrees < FOV - 5.0):
         raise ValueError(
             f"Rotation segment must be in (0, {FOV - 5.0:.1f}) degrees; "
@@ -698,7 +925,8 @@ def rotate_one_segment(controller, direction, nominal_degrees=None):
             "the robot may be obstructed or the action may be unsupported."
         )
     after = float(event.metadata["agent"]["rotation"]["y"])
-    delta = (after - before + 180.0) % 360.0 - 180.0
+    delta = (after - before + 180.0) % 360.0 - 180.0     # wrapped yaw change actually applied
+    # sanity checks: the simulator must really have rotated, in the right direction, by a sane amount
     min_expected = min(0.5, 0.5 * requested_degrees)
     if abs(delta) < min_expected:
         raise RuntimeError(
@@ -724,15 +952,15 @@ def turn_to_yaw(controller, target_yaw_deg, local_yaw, motion_model=None,
     if motion_model is not None and observe_callback is None:
         raise ValueError("VO-enabled turns require an observation callback after every segment")
     obs_count = 0
-    small_adjustments = 0
-    max_segments = int(math.ceil(180.0 / TURN_SEGMENT_DEG)) + 6
+    small_adjustments = 0      # counts tiny (<10 deg) final corrections so we don't dither forever
+    max_segments = int(math.ceil(180.0 / TURN_SEGMENT_DEG)) + 6   # worst case: a 180 turn plus slack
 
     while obs_count < max_segments:
-        diff = (target - local_yaw + 180.0) % 360.0 - 180.0
+        diff = (target - local_yaw + 180.0) % 360.0 - 180.0      # shortest signed angle to target
         if abs(diff) <= YAW_ALIGN_TOL_DEG:
             break
         direction = 1 if diff > 0 else -1
-        final_alignment = abs(diff) <= TURN_SEGMENT_DEG
+        final_alignment = abs(diff) <= TURN_SEGMENT_DEG          # last segment: turn exactly what is left
         commanded_degrees = abs(diff) if final_alignment else TURN_SEGMENT_DEG
         if final_alignment and commanded_degrees < 10.0:
             small_adjustments += 1
@@ -743,6 +971,7 @@ def turn_to_yaw(controller, target_yaw_deg, local_yaw, motion_model=None,
             nominal_degrees=commanded_degrees if final_alignment else None,
         )
         if motion_model is not None:
+            # odometry prediction uses the NOMINAL turn; VO then corrects it using what the camera saw
             motion_model.predict_turn(math.radians(direction * commanded_degrees))
         local_yaw = (
             math.degrees(motion_model.yaw) % 360.0
@@ -750,9 +979,9 @@ def turn_to_yaw(controller, target_yaw_deg, local_yaw, motion_model=None,
             else (local_yaw + direction * commanded_degrees) % 360.0
         )
         if observe_callback is not None:
-            observe_callback()
+            observe_callback()      # capture stereo, run VO, fuse pose, update map
             if motion_model is not None:
-                local_yaw = math.degrees(motion_model.yaw) % 360.0
+                local_yaw = math.degrees(motion_model.yaw) % 360.0   # yaw may have been corrected by VO
         obs_count += 1
         if mapper is not None and mapper.blind_frames >= MAX_BLIND_FRAMES:
             break
@@ -770,6 +999,7 @@ def turn_toward(controller, move_name, local_yaw, motion_model=None,
 
 
 def execute_move(controller, move_name, grid, log_odds, rob_rc, exit_rc, local_yaw):
+    #Caller has already turned to face `move_name`
     rows, cols = grid.shape
     dr, dc = CARDINAL_MOVES[move_name]
     nr, nc = rob_rc[0] + dr, rob_rc[1] + dc
@@ -786,7 +1016,7 @@ def execute_move(controller, move_name, grid, log_odds, rob_rc, exit_rc, local_y
     if log_odds[nr, nc] < L_OCC:
         log_odds[nr, nc] = L_STRICT - 0.10
     else:
-        log_odds[nr, nc] = BUMP_LOCK
+        log_odds[nr, nc] = BUMP_LOCK            # hard evidence from a physical collision
     grid[nr, nc] = BLOCKED_CELL
     return False, (nr, nc), local_yaw
 
@@ -804,12 +1034,14 @@ def step_final_approach(controller, mapper, vo, pose, grid, log_odds, visited_fr
     if dist <= GOAL_STOP_TOL_M:
         return True, True, rob_rc, local_yaw, 0.0, 0, 0, None, None
 
+    # bearing to the goal in the same convention as yaw (0 = +z, positive = turn right)
     target_yaw = math.degrees(math.atan2(dx, dz)) % 360.0
     step_mag = float(np.clip(dist if bump_retry == 0 else min(0.10, dist), 0.05, GRID_SIZE))
 
     frames = rotations = 0
     last_rgb = last_disp = None
 
+    # turn to face the goal first (any heading, not just cardinal directions)
     diff = (target_yaw - local_yaw + 180.0) % 360.0 - 180.0
     if abs(diff) > YAW_ALIGN_TOL_DEG:
         turn_state = {"rgb": None, "disp": None, "rob_rc": rob_rc}
@@ -831,6 +1063,7 @@ def step_final_approach(controller, mapper, vo, pose, grid, log_odds, visited_fr
         if mapper.blind_frames >= MAX_BLIND_FRAMES:
             return False, False, rob_rc, local_yaw, 0.0, frames, rotations, last_rgb, last_disp
 
+    # variable-length forward step straight at the goal
     with timed("capture"):
         event = controller.step(action="MoveAhead", moveMagnitude=step_mag)
     moved = bool(event.metadata.get("lastActionSuccess", False))
@@ -853,8 +1086,10 @@ def _to_local(spawn, x, z):
     dx, dz = x - sx, z - sz
     return dx * math.cos(yaw) - dz * math.sin(yaw), dx * math.sin(yaw) + dz * math.cos(yaw)
 
-
+# Capture the ground truth
 def capture_gt(controller):
+    #gt_free[r, c]: robot centre can stand there (AI2-THOR reachable positions)
+    #  Call right after spawn
     ag = controller.last_event.metadata["agent"]
     spawn = (ag["position"]["x"], ag["position"]["z"], math.radians(ag["rotation"]["y"]))
     reach = controller.step(action="GetReachablePositions").metadata["actionReturn"] or []
@@ -874,6 +1109,7 @@ def _eval_masks(grid):
     return free_p, blk, blk, free_p | blk
 
 
+# categories of the error map
 E_UNK, E_UNK_REACH, E_TRUE_FREE, E_TRUE_BLK, E_FALSE_FREE, E_PHANTOM = range(6)
 
 
@@ -884,12 +1120,13 @@ def error_map(grid, gt_free):
     e[~known & gt_free] = E_UNK_REACH
     e[pred_free & gt_free] = E_TRUE_FREE
     e[pred_blk & ~gt_free] = E_TRUE_BLK
-    e[pred_free & ~gt_free] = E_FALSE_FREE
-    e[pred_blk & gt_free] = E_PHANTOM
+    e[pred_free & ~gt_free] = E_FALSE_FREE      # believes free, robot cannot stand there -> collision
+    e[pred_blk & gt_free] = E_PHANTOM           # believes blocked, reachable -> detour / dead end
     return e
 
 
 def grid_quality(grid, gt_free):
+    """Only cells the method labelled are scored (UNKNOWN is not penalised); coverage is reported separately."""
     e = error_map(grid, gt_free)
     tp, fp = int((e == E_TRUE_BLK).sum()), int((e == E_PHANTOM).sum())
     fn, tn = int((e == E_FALSE_FREE).sum()), int((e == E_TRUE_FREE).sum())
@@ -897,12 +1134,14 @@ def grid_quality(grid, gt_free):
     prec, rec = div(tp, tp + fp), div(tp, tp + fn)
     free_p = _eval_masks(grid)[0]
     return dict(blocked_precision=prec, blocked_recall=rec, blocked_f1=div(2 * prec * rec, prec + rec),
-                false_free_rate=div(fn, fn + tn),
-                phantom_rate=div(fp, tp + fp),
+                false_free_rate=div(fn, fn + tn),     # of predicted-FREE cells, share the robot cannot stand on
+                phantom_rate=div(fp, tp + fp),        # = 1 - precision
                 coverage=float((free_p & gt_free).sum() / max(int(gt_free.sum()), 1)))
 
 
 def bfs_cells(free, start, goal):
+    #Shortest 4-connected path in cells on the GT free mask (same action space as the robot)
+    # use to compare path length
     if not (free[start] and free[goal]):
         return None
     dist, q = {start: 0}, deque([start])
@@ -923,7 +1162,7 @@ def score_episode(controller, gt, grid, exit_rc, moves_ok, collisions, rotations
     pos = controller.last_event.metadata["agent"]["position"]
     lx, lz = _to_local(gt["spawn"], pos["x"], pos["z"])
     goal_x, goal_z = goal_xy(exit_rc)
-    success = math.hypot(lx - goal_x, lz - goal_z) <= ROBOT_RADIUS_M
+    success = math.hypot(lx - goal_x, lz - goal_z) <= ROBOT_RADIUS_M        # GT pose, not dead reckoning
     L = float(path_m) if path_m is not None else moves_ok * GRID_SIZE
     cells = bfs_cells(gt["gt_free"], (HALF_GRID_CELLS, HALF_GRID_CELLS), exit_rc)
     L_star = None if cells is None else cells * GRID_SIZE
@@ -937,13 +1176,17 @@ def score_episode(controller, gt, grid, exit_rc, moves_ok, collisions, rotations
     return out
 
 
-# LIVE PLOT
+#LIVE PLOT: occupancy grid
+# grid vs ground truth
+# left camera
+#  disparity
 
 class LiveStereoPlotter:
     def __init__(self, grid, work_w, work_h, gt_free, goal, max_disp=NUM_DISP):
         plt.ion()
         self.gt_free = gt_free
         self.max_disp = max_disp
+        # Search from the goal once to find the next step for each cell on the overview.
         self.gt_next_step = {goal: None} if gt_free[goal] else {}
         queue = deque(self.gt_next_step)
         rows, cols = gt_free.shape
@@ -956,6 +1199,7 @@ class LiveStereoPlotter:
                     self.gt_next_step[neighbor] = (row, col)
                     queue.append(neighbor)
 
+        # Give the two map panels the full top row.
         self.fig, axes = plt.subplot_mosaic(
             [["grid", "grid", "grid", "errors", "errors", "errors"],
              ["rgb", "rgb", "disparity", "disparity", "ground_truth", "ground_truth"]],
@@ -966,13 +1210,14 @@ class LiveStereoPlotter:
         self.ax_err.sharex(self.ax_grid)
         self.ax_err.sharey(self.ax_grid)
 
-        self.cmap = ListedColormap(["#2b83ba", "#fdae61", "#ffffff", "#2c3e50", "#bdc3c7"])
+        self.cmap = ListedColormap(["#2b83ba", "#fdae61", "#ffffff", "#2c3e50", "#bdc3c7"])   # est. cell, exit, free, blocked, unknown
         self.im_grid = self.ax_grid.imshow(grid, cmap=self.cmap, vmin=-2.5, vmax=2.5, interpolation="nearest")
         self.path_line, = self.ax_grid.plot([], [], color="#00a86b", linewidth=1.8, marker=".", markersize=4, label="A* planned")
         self.taken_line, = self.ax_grid.plot([], [], color="#d62728", linewidth=2.0, marker=".", markersize=4, label="Est. path")
         self.actual_taken_line, = self.ax_grid.plot(
             [], [], color="#0b927d", linewidth=1.6, linestyle="--", alpha=0.85, label="Actual path (GT)"
         )
+        # line between the estimated and true pose = pose drift
         self.drift_line, = self.ax_grid.plot(
             [], [], color="#111111", linewidth=1.5, linestyle=":", zorder=5, label="Pose drift"
         )
@@ -1017,6 +1262,7 @@ class LiveStereoPlotter:
         self.ax_disp.axis("off")
         self.ax_disp.set_title("SGBM disparity (black = rejected)")
 
+        # Draw the reachable map, route line, and robot and goal markers in the overview.
         gt_cmap = ListedColormap(["#344256", "#f3f5f8"])
         self.ax_gt.imshow(self.gt_free, cmap=gt_cmap, vmin=0, vmax=1, interpolation="nearest")
         self.gt_path, = self.ax_gt.plot([], [], color="#3b63ed", linewidth=2.5, label="Shortest route")
@@ -1029,13 +1275,16 @@ class LiveStereoPlotter:
         self.ax_gt.set(xticks=[], yticks=[])
         self.ax_gt.set_title("Ground truth\n ", fontsize=10)
         self.ax_gt.legend(loc="upper center", bbox_to_anchor=(0.5, -0.03), ncol=2, fontsize=8)
+        # Keep the overview focused on the reachable area, including spawn and goal.
         rows, cols = np.nonzero(self.gt_free)
         rows = [*rows, HALF_GRID_CELLS, goal[0]]
         cols = [*cols, HALF_GRID_CELLS, goal[1]]
         self.ax_gt.set(xlim=(min(cols) - 2, max(cols) + 2), ylim=(max(rows) + 2, min(rows) - 2))
+        # Fix both map views at startup, leaving a stereo-range margin around the room.
         padding = math.ceil(MAX_RANGE / GRID_SIZE) + 0.5
         self.ax_grid.set(xlim=(max(-0.5, min(cols) - padding), min(grid.shape[1] - 0.5, max(cols) + padding)),
                          ylim=(min(grid.shape[0] - 0.5, max(rows) + padding), max(-0.5, min(rows) - padding)))
+        # Reserve space for both lines of the live map titles before laying out the figure.
         self.ax_grid.set_title("Occupancy grid · Collisions: 0\n ", fontsize=10)
         self.ax_err.set_title("Grid vs ground truth (robot-radius C-space)\n ", fontsize=10)
         plt.tight_layout()
@@ -1049,6 +1298,7 @@ class LiveStereoPlotter:
         self.actual_taken_line.set_data(
             [p[1] for p in actual_taken_path], [p[0] for p in actual_taken_path]
         )
+        # Show the same running collision count that the episode reports.
         self.ax_grid.set_title(f"Occupancy grid (step {step_idx}) · Collisions: {collisions}\n{status}", fontsize=10)
         if self.gt_free is not None:
             self.im_err.set_data(error_map(grid, self.gt_free))
@@ -1071,6 +1321,7 @@ class LiveStereoPlotter:
             self.gt_actual_robot.set_data([actual_col], [actual_row])
             self.gt_actual_robot.set_marker(actual_marker)
 
+            # Follow the stored steps to draw the remaining route from the actual pose cell.
             actual_cell = (int(round(actual_row)), int(round(actual_col)))
             route, cell = [], actual_cell
             while cell in self.gt_next_step:
@@ -1095,6 +1346,7 @@ class LiveStereoPlotter:
             self.ax_disp.set_title(f"SGBM disparity (black = rejected)\n{extra}", fontsize=9)
         self.fig.canvas.draw()
         self.fig.canvas.flush_events()
+        # Process GUI events without raising the plot window on each update.
         self.fig.canvas.start_event_loop(0.05)
 
     def save(self, path="occupancy_final.png"):
@@ -1108,6 +1360,8 @@ class GaussianMotionModel:
     Pose convention: x is right, z is forward, yaw=0 faces +z and positive yaw turns right.
     - During `move`: physical yaw does not change, so VO refines only (x, z).
     - During `turn`: physical base position does not change, so VO refines only yaw.
+
+    Flow per action: predict_move/predict_turn (nominal odometry) -> fuse_vo (blend in the VO measurement).
     """
     def __init__(self, sigma_translation=MOVE_NOISE_SIGMA_M,
                  sigma_rotation_deg=TURN_NOISE_SIGMA_DEG, seed=7,
@@ -1116,20 +1370,23 @@ class GaussianMotionModel:
         self.sigma_translation = float(sigma_translation)
         self.sigma_rotation = math.radians(float(sigma_rotation_deg))
         self.x, self.z, self.yaw = 0.0, 0.0, 0.0
+        # gains = how much of the (VO - odometry) disagreement we accept. Rotation VO is trusted much more
+        # than translation VO (far-feature rotation is well conditioned; SGBM depth makes translation noisier).
         self.vo_translation_gain = float(vo_translation_gain)
         self.vo_rotation_gain = float(vo_rotation_gain)
-        self._prior = None
-        self._predicted = None
-        self._pending_kind = None
-        self.vo_fused = 0
-        self.vo_rejected = 0
-        self.loop_closures = 0
+        self._prior = None          # pose before the action
+        self._predicted = None      # pose odometry predicts after the action
+        self._pending_kind = None   # "move" or "turn"
+        self.vo_fused = 0           # accepted VO measurements
+        self.vo_rejected = 0        # VO measurements rejected by quality / innovation gates
+        self.loop_closures = 0      # accepted 360-degree panorama loop closures
 
     @property
     def has_pending_prediction(self):
         return self._prior is not None and self._predicted is not None
 
     def predict_move(self, distance=GRID_SIZE):
+        # dead-reckon a forward move of `distance` along the current heading
         self._prior = (self.x, self.z, self.yaw)
         self._pending_kind = "move"
         d = float(distance)
@@ -1138,6 +1395,7 @@ class GaussianMotionModel:
         self._predicted = (self.x, self.z, self.yaw)
 
     def predict_turn(self, radians, add_noise=False):
+        # dead-reckon an in-place turn (optionally add simulated noise to the prediction)
         self._prior = (self.x, self.z, self.yaw)
         self._pending_kind = "turn"
         delta = float(radians)
@@ -1148,14 +1406,17 @@ class GaussianMotionModel:
 
     @staticmethod
     def _vo_to_body_motion(result, camera_pitch_deg):
+        # OpenCV PnP gives the transform from the previous camera frame to the current one (OpenCV axes: y down).
+        # Convert it to robot-body motion (x right, y up, z forward) and un-tilt by the camera pitch.
         R_cv = np.asarray(result["rotation"], dtype=np.float64).reshape(3, 3)
         t_cv = np.asarray(result["translation"], dtype=np.float64).reshape(3)
-        R_inv_cv = R_cv.T
+        R_inv_cv = R_cv.T                       # invert: camera MOTION instead of scene motion
         t_move_cv = -R_inv_cv @ t_cv
-        cv_to_y_up = np.diag([1.0, -1.0, 1.0])
+        cv_to_y_up = np.diag([1.0, -1.0, 1.0])  # flip y axis (OpenCV y-down -> our y-up)
         R_move_cam = cv_to_y_up @ R_inv_cv @ cv_to_y_up
         t_move_cam = cv_to_y_up @ t_move_cv
 
+        # rotate from the pitched camera frame into the level body frame
         pitch = math.radians(float(camera_pitch_deg))
         c, sn = math.cos(pitch), math.sin(pitch)
         cam_to_body = np.array([[1.0, 0.0, 0.0],
@@ -1166,10 +1427,12 @@ class GaussianMotionModel:
         vo_dx = float(t_move_body[0])
         vo_dy = float(t_move_body[1])
         vo_dz = float(t_move_body[2])
-        vo_dyaw = math.atan2(float(R_move_body[0, 2]), float(R_move_body[2, 2]))
+        vo_dyaw = math.atan2(float(R_move_body[0, 2]), float(R_move_body[2, 2]))   # yaw about the vertical axis
         return vo_dx, vo_dy, vo_dz, vo_dyaw
 
     def fuse_vo(self, result, camera_pitch_deg=0.0, cam_fwd_off=0.0):
+        # Blend the VO measurement into the odometry prediction, after quality + innovation gating.
+        # Returns True if the measurement was accepted.
         if not self.has_pending_prediction:
             return False
         prior = self._prior
@@ -1180,6 +1443,7 @@ class GaussianMotionModel:
             self.clear_prediction()
             return False
 
+        # quality gates: enough inliers, high enough inlier ratio, low reprojection error
         mode = result.get("mode", "pnp")
         min_inliers = 12 if mode == "pure_rotation" else 15
         inliers = int(result.get("inliers", 0))
@@ -1194,10 +1458,12 @@ class GaussianMotionModel:
 
         px, pz, prior_yaw = prior
         pred_x, pred_z, pred_yaw = pred
+        # rotate VO's body-frame translation into the map frame using the pre-action heading
         wx = vo_dx * math.cos(prior_yaw) + vo_dz * math.sin(prior_yaw)
         wz = -vo_dx * math.sin(prior_yaw) + vo_dz * math.cos(prior_yaw)
         odom_dx, odom_dz = pred_x - px, pred_z - pz
         odom_dyaw = (pred_yaw - prior_yaw + math.pi) % (2.0 * math.pi) - math.pi
+        # innovation = VO minus odometry
         yaw_innovation = (vo_dyaw - odom_dyaw + math.pi) % (2.0 * math.pi) - math.pi
         trans_innovation = math.hypot(wx - odom_dx, wz - odom_dz)
 
@@ -1222,11 +1488,13 @@ class GaussianMotionModel:
                     self.clear_prediction()
                     return False
 
+        # blend weights grow with VO quality (inlier ratio mapped from [0.25, 0.80] to [0, 1])
         quality = float(np.clip((inlier_ratio - 0.25) / 0.55, 0.0, 1.0))
         alpha_t = self.vo_translation_gain * (0.55 + 0.45 * quality)
         alpha_r = self.vo_rotation_gain * (0.75 + 0.25 * quality)
 
         if kind == "turn":
+            # base does not translate during a turn: keep position, correct yaw only
             self.x, self.z = px, pz
             self.yaw = (prior_yaw + odom_dyaw + alpha_r * yaw_innovation) % (2.0 * math.pi)
         else:
@@ -1249,9 +1517,10 @@ class GaussianMotionModel:
                 float(result.get("reprojection_error", float("inf"))) > 3.5):
             return False
         _dx, _dy, _dz, loop_dyaw = self._vo_to_body_motion(result, camera_pitch_deg)
+        # absolute yaw implied by the direct match to the start frame (no accumulated turn drift)
         target_yaw = (float(ref_yaw_rad) + loop_dyaw) % (2.0 * math.pi)
         correction = (target_yaw - self.yaw + math.pi) % (2.0 * math.pi) - math.pi
-        if abs(correction) > math.radians(max_correction_deg):
+        if abs(correction) > math.radians(max_correction_deg):    # implausibly large: reject
             return False
         self.yaw = target_yaw
         self.loop_closures += 1
@@ -1307,21 +1576,24 @@ class StereoFeatureVO:
         self.mapper = mapper
         # Higher feature budget + lower FAST threshold preserves yaw lock on low-contrast walls
         self.orb = cv2.ORB_create(nfeatures=2000, scaleFactor=1.2, nlevels=8, fastThreshold=6)
-        self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+        self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING)    # Hamming distance is the right metric for binary ORB descriptors
         self.rng = np.random.default_rng(0)
+        # previous frame's keypoints, descriptors and their 3D points (from stereo disparity)
         self.prev_kp = None
         self.prev_desc = None
         self.prev_points3d = None
         self.K = np.array([[mapper.fx, 0.0, mapper.cx],
                            [0.0, mapper.fy, mapper.cy],
-                           [0.0, 0.0, 1.0]], dtype=np.float64)
+                           [0.0, 0.0, 1.0]], dtype=np.float64)   # camera intrinsics matrix
 
     def snapshot(self):
+        # save the current reference frame (used as the start of a 360 panorama for loop closure)
         if self.prev_kp is None or self.prev_desc is None:
             return None
         return (self.prev_kp, self.prev_desc, self.prev_points3d)
 
     def _feature_points_3d(self, keypoints, disparity):
+        # give each ORB keypoint a 3D point (camera frame, y up) from the disparity map; None if no valid depth
         points = [None] * len(keypoints)
         if disparity is None or len(keypoints) == 0:
             return points
@@ -1366,6 +1638,7 @@ class StereoFeatureVO:
         ids, d = ids[valid], d[valid]
         if ids.size == 0:
             return points
+        # same back-projection as ClassicalStereoMapper.points()
         z = self.mapper.fb / d
         x = (uv[ids, 0] - self.mapper.cx) * z / self.mapper.fx
         y_up = -(uv[ids, 1] - self.mapper.cy) * z / self.mapper.fy
@@ -1374,6 +1647,7 @@ class StereoFeatureVO:
         return points
 
     def _to_unit_rays(self, pts):
+        # pixel coordinates -> unit bearing vectors (depth-free; used for pure-rotation estimation)
         x = (pts[:, 0] - self.mapper.cx) / self.mapper.fx
         y = (pts[:, 1] - self.mapper.cy) / self.mapper.fy
         rays = np.column_stack((x, y, np.ones(len(pts), dtype=np.float64)))
@@ -1383,10 +1657,12 @@ class StereoFeatureVO:
     def _kabsch(P, Q):
         """Solve R in SO(3) minimizing sum ||q_i - R p_i||^2."""
         U, _, Vt = np.linalg.svd(Q.T @ P)
-        det_sign = 1.0 if np.linalg.det(U @ Vt) >= 0.0 else -1.0
+        det_sign = 1.0 if np.linalg.det(U @ Vt) >= 0.0 else -1.0    # guard against reflections
         return U @ np.diag([1.0, 1.0, det_sign]) @ Vt
 
     def _estimate_pure_rotation(self, pts1, pts2):
+        # RANSAC over 2-ray samples to find the rotation that maps frame-1 bearings onto frame-2 bearings.
+        # Needs no depth, so it works for far features during in-place turns.
         n = len(pts1)
         if n < 12:
             return None
@@ -1398,7 +1674,7 @@ class StereoFeatureVO:
         best_count = 0
         for _ in range(150):
             i, j = self.rng.choice(n, 2, replace=False)
-            if abs(float(P[i] @ P[j])) > 0.995:
+            if abs(float(P[i] @ P[j])) > 0.995:     # nearly parallel rays: degenerate sample
                 continue
             R = self._kabsch(P[[i, j]], Q[[i, j]])
             pred = P @ R.T
@@ -1411,6 +1687,7 @@ class StereoFeatureVO:
         if best_inl is None or best_count < 12:
             return None
 
+        # refit on all inliers, then re-evaluate
         R = self._kabsch(P[best_inl], Q[best_inl])
         pred_all = P @ R.T
         inl = (pred_all[:, 2] > 1e-3) & (np.einsum("ij,ij->i", pred_all, Q) >= cos_tol)
@@ -1418,6 +1695,7 @@ class StereoFeatureVO:
         if idx.size < 12:
             return None
 
+        # median pixel reprojection error of the inliers
         pred = pred_all[idx]
         u_hat = self.mapper.fx * (pred[:, 0] / pred[:, 2]) + self.mapper.cx
         v_hat = self.mapper.fy * (pred[:, 1] / pred[:, 2]) + self.mapper.cy
@@ -1435,11 +1713,13 @@ class StereoFeatureVO:
         }
 
     def _estimate_between(self, kp1, desc1, pts3d1, kp2, desc2, pure_rotation=False):
+        # estimate camera motion between frame 1 (with 3D points) and frame 2
         if desc1 is None or desc2 is None or kp1 is None or kp2 is None:
             return None
         if len(desc1) < 2 or len(desc2) < 2:
             return None
 
+        # kNN match + Lowe ratio test (0.75) + one-to-one constraint
         raw = self.matcher.knnMatch(desc1, desc2, k=2)
         good = []
         used_train = set()
@@ -1463,7 +1743,7 @@ class StereoFeatureVO:
         if len(obj_y_up) >= 20:
             obj_y_up = np.asarray(obj_y_up, dtype=np.float64)
             obj_cv = obj_y_up.copy()
-            obj_cv[:, 1] *= -1.0
+            obj_cv[:, 1] *= -1.0     # our y-up -> OpenCV y-down
             img = np.asarray(image_points, dtype=np.float64)
             ok, rvec, tvec, inliers = cv2.solvePnPRansac(
                 obj_cv, img, self.K, None, iterationsCount=180, reprojectionError=2.0,
@@ -1472,6 +1752,7 @@ class StereoFeatureVO:
             if ok and inliers is not None and len(inliers) >= 15:
                 idx = inliers.reshape(-1)
                 try:
+                    # refine on inliers with iterative (Levenberg-Marquardt) PnP, starting from the RANSAC guess
                     ok_ref, rvec_ref, tvec_ref = cv2.solvePnP(
                         obj_cv[idx], img[idx], self.K, None, rvec.copy(), tvec.copy(), True,
                         flags=cv2.SOLVEPNP_ITERATIVE,
@@ -1532,6 +1813,7 @@ class StereoFeatureVO:
             keypoints, desc, pure_rotation=pure_rotation,
         )
 
+        # current frame becomes the reference for the next call
         self.prev_kp = keypoints
         self.prev_desc = desc
         self.prev_points3d = points3d
@@ -1577,17 +1859,21 @@ def integrate_stereo_observation(controller, mapper, vo, pose, grid, log_odds,
     mapper.blind_frames = (mapper.blind_frames + 1) if broken else 0
 
     if broken:
+        # no usable stereo: discard the pending odometry prediction and don't touch the map
         pose.clear_prediction()
         estimated_rc = pose_to_grid(pose, grid.shape)
         threshold_grid(grid, log_odds, visited_free, estimated_rc, exit_rc)
         return rgb_left, disp, estimated_rc, None, False
 
+    # back-projection + RANSAC floor plane (done once, shared by VO pitch and mapping)
     with timed("mapping"):
         extracted = mapper.extract_points_and_plane(disp)
 
+    # visual odometry against the previous frame (turns use the pure-rotation fallback)
     with timed("vo"):
         vo_result = vo.update(rgb_left, disp, pure_rotation=(pose._pending_kind == "turn"))
 
+    # VO needs the camera pitch to convert camera motion into robot-body motion
     pitch_deg = extracted[5] if extracted is not None else mapper.last.get("pitch_est")
     fused = False
     if pitch_deg is not None:
@@ -1597,8 +1883,9 @@ def integrate_stereo_observation(controller, mapper, vo, pose, grid, log_odds,
             cam_fwd_off=float(mapper.cam_fwd_off or 0.0),
         )
     if not fused:
-        pose.clear_prediction()
+        pose.clear_prediction()     # fall back to pure odometry for this action
 
+    # quantize the fused pose to a grid cell, then map with the CORRECTED pose
     estimated_rc = pose_to_grid(pose, grid.shape)
     if extracted is not None:
         mapper.update_grid_from_disparity(
@@ -1618,7 +1905,7 @@ def scan_all_directions_stereo(controller, mapper, vo, pose, grid, log_odds,
     frames = 0
     start_yaw = local_yaw
     start_yaw_rad = pose.yaw
-    start_snapshot = vo.snapshot()
+    start_snapshot = vo.snapshot()      # reference frame to close the loop against
 
     for _ in range(int(round(360.0 / TURN_SEGMENT_DEG))):
         rotate_one_segment(controller, +1)
@@ -1640,6 +1927,7 @@ def scan_all_directions_stereo(controller, mapper, vo, pose, grid, log_odds,
         if pose.fuse_loop_yaw(loop_res, start_yaw_rad, camera_pitch_deg=float(pitch_deg)):
             local_yaw = math.degrees(pose.yaw) % 360.0
 
+    # the physical heading should be back at the start; turn off any small residual error
     residual = (start_yaw - local_yaw + 180.0) % 360.0 - 180.0
     correction_segments = 0
     while abs(residual) > YAW_ALIGN_TOL_DEG and correction_segments < 4:
@@ -1659,20 +1947,26 @@ def scan_all_directions_stereo(controller, mapper, vo, pose, grid, log_odds,
         if mapper.blind_frames >= MAX_BLIND_FRAMES:
             break
     return last_rgb, last_disp, rob_rc, local_yaw, frames
+# do a 360 degree survey, used at spawn once so the robot starts with map of all directions
+# when stuck, also does 360 degree survey (move_name is None)
 
+
+# MAIN iterates through finding the next best move and executing
+# using our provided A* algorithm and vision algorithms
 
 if __name__ == "__main__":
     controller, occ_grid, log_odds, rob_rc, exit_rc, pitch_deg = init_environment()
-    gt = capture_gt(controller)
+    gt = capture_gt(controller)                      # evaluation + error panel only
     true_cam_h = float(controller.last_event.metadata["cameraPosition"]["y"])
 
     initial_pair = capture_stereo_pair(controller)
     cam_fwd_off = float(getattr(controller, "_stereo_rig", {}).get("fwd_off", 0.0))
     stereo_mapper = ClassicalStereoMapper.from_frame(
-        initial_pair[0], pitch_deg=pitch_deg, cam_fwd_off=cam_fwd_off
+        initial_pair[0], pitch_deg=pitch_deg, cam_fwd_off=cam_fwd_off   # pitch used only if USE_RANSAC_GROUND=False
     )
     stereo_vo = StereoFeatureVO(stereo_mapper)
-    pose_est = GaussianMotionModel()
+    pose_est = GaussianMotionModel()          # estimated continuous pose (starts at the spawn origin)
+    # Give the overview the same goal cell already used by navigation.
     plotter = LiveStereoPlotter(
         occ_grid, stereo_mapper.W, stereo_mapper.H, gt["gt_free"], exit_rc,
         max_disp=stereo_mapper.num_disp,
@@ -1686,11 +1980,12 @@ if __name__ == "__main__":
     actual_taken_path = [init_actual_rc] if init_actual_rc is not None else []
     frames = moves_ok = collisions = rotations = steps = 0
     dist_moved = 0.0
-    repeated_bump = None
+    repeated_bump = None           # (cell, move) of the last failed move, to detect being stuck
     repeated_bump_count = 0
     final_approach_attempts = 0
     final_approach_bumps = 0
 
+    # first observation at spawn initializes VO and the map
     last_rgb, last_disp, rob_rc, _vo, _fused = integrate_stereo_observation(
         controller, stereo_mapper, stereo_vo, pose_est, occ_grid, log_odds,
         visited_free, rob_rc, exit_rc, stereo_pair=initial_pair,
@@ -1716,7 +2011,7 @@ if __name__ == "__main__":
 
         with timed("planning"):
             move_name, path = next_move(occ_grid)
-            if move_name is None and not path:
+            if move_name is None and not path:       # no path: plan on confident obstacles only (does NOT erase map)
                 strict = occ_grid.copy()
                 threshold_grid(strict, log_odds, visited_free, rob_rc, exit_rc, strict=True)
                 move_name, path = next_move(strict)
@@ -1725,6 +2020,7 @@ if __name__ == "__main__":
         extra = (f"RANSAC floor: pitch={stereo_mapper.last['pitch_est']:.1f} deg, "
                  f"cam h={stereo_mapper.last['cam_h_est']:.2f} m"
                  if "pitch_est" in stereo_mapper.last else "")
+        # Refresh the overview from the current tracked cell and heading.
         plotter.update(
             occ_grid, path, last_rgb, last_disp, step,
             f"Estimated {rob_rc} -> Goal {exit_rc} | next: {move_name}",
@@ -1770,7 +2066,7 @@ if __name__ == "__main__":
             continue
 
         if move_name is None:
-            if rob_rc not in scanned:
+            if rob_rc not in scanned:                # stuck: one 360 scan per cell
                 last_rgb, last_disp, rob_rc, local_yaw, nframes = scan_all_directions_stereo(
                     controller, stereo_mapper, stereo_vo, pose_est, occ_grid, log_odds,
                     visited_free, rob_rc, exit_rc, local_yaw,
@@ -1782,6 +2078,7 @@ if __name__ == "__main__":
             print(f"[Step {step}] No valid path found!")
             break
 
+        # turn, LOOK, then re-plan (never move after a blind turn)
         target_yaw = float(MOVE_TO_YAW[move_name])
         diff = (target_yaw - local_yaw + 180.0) % 360.0 - 180.0
         if abs(diff) > YAW_ALIGN_TOL_DEG:
@@ -1812,7 +2109,7 @@ if __name__ == "__main__":
             visited_free.add(old_rc)
             repeated_bump = None
             repeated_bump_count = 0
-            pose_est.predict_move(GRID_SIZE)
+            pose_est.predict_move(GRID_SIZE)      # nominal odometry; VO refines it inside integrate_stereo_observation
             last_rgb, last_disp, new_rc, _vo, _fused = integrate_stereo_observation(
                 controller, stereo_mapper, stereo_vo, pose_est, occ_grid, log_odds,
                 visited_free, rob_rc, exit_rc
@@ -1831,6 +2128,7 @@ if __name__ == "__main__":
             collisions += 1
             if target_rc != rob_rc:
                 visited_free.discard(target_rc)
+            # stop if we keep bumping the same move from the same cell
             bump_key = (rob_rc, move_name)
             if bump_key == repeated_bump:
                 repeated_bump_count += 1
@@ -1855,6 +2153,7 @@ if __name__ == "__main__":
         else ("STOPPED (stereo camera failure)" if stereo_mapper.blind_frames >= MAX_BLIND_FRAMES
               else "STOPPED (no path / step limit)")
     )
+    # Show the final robot pose and remaining route in the saved dashboard.
     plotter.update(
         occ_grid, [], last_rgb, last_disp, steps,
         status_final, taken_path,
