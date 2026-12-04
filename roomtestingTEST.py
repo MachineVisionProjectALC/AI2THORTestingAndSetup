@@ -1,8 +1,7 @@
 """
 roomtesting.py -- stereo -> 2D occupancy grid -> A*, in AI2-THOR / ProcTHOR (single file).
 
-Two vision pipelines share ONE back end (log-odds grid, A*, dead-reckoning odometry, scoring), so the
-runs differ ONLY in how the images are turned into per-cell evidence:
+The discrete-motion experiments share log-odds mapping, A*, dead reckoning and scoring:
 
   classical : LAB+CLAHE -> SGBM disparity (texture-gated) -> RANSAC floor plane -> height-threshold evidence
   deep      : RAFT-Stereo disparity
@@ -11,7 +10,11 @@ runs differ ONLY in how the images are turned into per-cell evidence:
               -> [semantic class + height decide obstacle / floor evidence per pixel]         (seg_evidence)
   Each [bracketed] module has its own switch; see METHODS for the ablation ladder.
 
-PERFECT INFORMATION STILL USED (state in the report) -- identical for both methods:
+The deep_raft_odom and deep_raft_slam modes use the same continuous, noisy-motion navigation loop.
+deep_raft_slam uses stereo visual odometry to correct the pose before writing to the map.
+deep_slam also enables the optional deep mapping models.
+
+The discrete-motion experiments use:
   * discrete odometry: MoveAhead == exactly one cell, Rotate* == exactly 90 deg (dead reckoning)
   * goal given as a relative (right, ahead) offset from spawn
   * camera intrinsics / baseline (calibration, fine)
@@ -26,6 +29,11 @@ Deep-side setup (classical needs none of it; torch/transformers are imported laz
   put raftstereo-realtime.pth in RAFT-Stereo/models/         (or set RAFT_STEREO_CKPT)
   SegFormer and Depth Anything V2 weights download from Hugging Face on first run.
 """
+# Before the continuous runs, the comparison used one discrete backend.
+# Two vision pipelines share ONE back end (log-odds grid, A*, dead-reckoning odometry, scoring), so the
+# runs differ ONLY in how the images are turned into per-cell evidence:
+# This assumption applied to the discrete runs above.
+# PERFECT INFORMATION STILL USED (state in the report) -- identical for both methods:
 import heapq
 import math
 import re
@@ -482,6 +490,7 @@ class DeepStereoMapper(ClassicalStereoMapper):
         self.use_seg = seg_ground or seg_evidence
         self.vv, self.uu = [a.astype(np.float32) for a in np.mgrid[0:self.H, 0:self.W]]
         self.d_hi_deep = self.fb / MIN_RANGE            # RAFT has no NUM_DISP cap
+        self.cam_fwd_off = 0.0                        # legacy projection uses the camera at the tracked cell
         self.mono_scale = 1.0                           # last good stereo/mono scale (reused when overlap is tiny)
 
         self._load_raft(preset, num_iters, repo_dir)
@@ -639,8 +648,10 @@ class DeepStereoMapper(ClassicalStereoMapper):
         return np.isfinite(d) & (d >= self.d_lo) & (d <= self.d_hi_deep) & ((self.uu - d) >= 0)
 
     def compute_clean_disparity(self, img_l, img_r):
-        d = self._raft_raw(img_l, img_r)
-        return np.where(self._stereo_ok(d), d, 0.0).astype(np.float32)
+        # The shared helper now filters disparity for both callers.
+        # d = self._raft_raw(img_l, img_r)
+        # return np.where(self._stereo_ok(d), d, 0.0).astype(np.float32)
+        return self.measure_disparity((img_l, img_r))[0]
 
     def _fuse_depth(self, d_raw, z_mono):
         """
@@ -692,13 +703,21 @@ class DeepStereoMapper(ClassicalStereoMapper):
         return ov.astype(np.uint8)
 
     # ---- grid update ---------------------------------------------------
-    def update_grid_from_stereo(self, grid, log_odds, visited_free, rob_rc, exit_rc, local_yaw, rgb_left, rgb_right):
-        img_l, img_r = self._prep(rgb_left), self._prep(rgb_right)
-
-        with timed("disparity"):
-            d_raw = self._raft_raw(img_l, img_r)
+    # Split this step so VO can correct the pose before writing to the map.
+    # def update_grid_from_stereo(self, grid, log_odds, visited_free, rob_rc, exit_rc, local_yaw, rgb_left, rgb_right):
+    #     img_l, img_r = self._prep(rgb_left), self._prep(rgb_right)
+    #     with timed("disparity"):
+    #         d_raw = self._raft_raw(img_l, img_r)
+    def measure_disparity(self, stereo_pair):
+        left, right = stereo_pair
+        d_raw = self._raft_raw(self._prep(left), self._prep(right))
         d_clean = np.where(self._stereo_ok(d_raw), d_raw, 0.0).astype(np.float32)
+        # clean disparity for VO and plotting, raw disparity for optional depth fusion
+        return d_clean, d_raw
 
+    def prepare_mapping(self, rgb_left, d_raw):
+        """Prepare camera-frame evidence and pitch before a pose is chosen."""
+        img_l = self._prep(rgb_left)
         z_mono = None
         if self.mono_fill:
             with timed("mono_depth"):
@@ -726,7 +745,9 @@ class DeepStereoMapper(ClassicalStereoMapper):
             ceil_pt = ceil_img[v_idx, u_idx] if ceil_img is not None else None
         self.last.update(n_points=len(pts), n_mono=int(from_mono.sum()))
         if len(pts) < 50:
-            return d_clean
+            # Skip mapping and pass the last pitch to VO if we have one.
+            # return d_clean
+            return None, self.last.get("pitch_est")
 
         # floor plane: stereo points only (mono scale error must not bias it)
         with timed("ground"):
@@ -741,22 +762,59 @@ class DeepStereoMapper(ClassicalStereoMapper):
             plane = self.estimate_ground(pts[st], z[st], v_idx[st], sig[st], cand=cand)
         self.last["ground_src"] = ground_src
         if plane is None:                                                   # no floor model yet -> skip, never guess
-            return d_clean
+            # The caller now returns disparity separately.
+            # return d_clean
+            return None, self.last.get("pitch_est")
         n, d = plane
         h = pts @ n + d
         pitch_est = math.degrees(math.atan2(-n[2], n[1]))
         self.last.update(pitch_est=pitch_est, cam_h_est=d)
+        evidence = pts, h, z, sig, floor_pt, ceil_pt, from_mono, v_idx, u_idx
+        return evidence, pitch_est
 
+    def apply_mapping(self, grid, log_odds, visited_free, rob_rc, exit_rc,
+                      evidence, pitch_deg, xz, yaw_deg):
+        pts, h, z, sig, floor_pt, ceil_pt, from_mono, v_idx, u_idx = evidence
+        # Translate from the base to the left camera before projecting its points.
+        yaw = math.radians(yaw_deg)
+        offset = self.cam_fwd_off
+        camera_xz = (xz[0] + offset * math.sin(yaw), xz[1] + offset * math.cos(yaw))
         with timed("mapping"):
-            x, zl = self.to_local(pts, pitch_est, local_yaw, self.robot_xz(rob_rc))
+            # The continuous pose can lie between cells and includes the camera offset.
+            # x, zl = self.to_local(pts, pitch_est, local_yaw, self.robot_xz(rob_rc))
+            x, zl = self.to_local(pts, pitch_deg, yaw_deg, camera_xz)
             obs, flr = self._classify(h, z, sig, floor_pt, ceil_pt)
             w = (z / self.fx) ** 2
             w[from_mono] *= DEEP_MONO_WEIGHT
-            ev_img[v_idx[flr], u_idx[flr]] = 1
-            ev_img[v_idx[obs], u_idx[obs]] = 2
+            # The plot buffer now comes from prepare_mapping through self.vis.
+            # ev_img[v_idx[flr], u_idx[flr]] = 1
+            # ev_img[v_idx[obs], u_idx[obs]] = 2
+            self.vis["evidence"][v_idx[flr], u_idx[flr]] = 1
+            self.vis["evidence"][v_idx[obs], u_idx[obs]] = 2
             hit, floor = self.cell_evidence(grid.shape, x, zl, h, z, sig, w=w, masks=(obs, flr))
             self.apply_evidence(grid, log_odds, visited_free, rob_rc, exit_rc, hit, floor)
+
+    def update_grid_from_stereo(self, grid, log_odds, visited_free, rob_rc, exit_rc, local_yaw, rgb_left, rgb_right):
+        with timed("disparity"):
+            d_clean, d_raw = self.measure_disparity((rgb_left, rgb_right))
+        evidence, pitch_deg = self.prepare_mapping(rgb_left, d_raw)
+        if evidence is not None:
+            self.apply_mapping(grid, log_odds, visited_free, rob_rc, exit_rc,
+                               evidence, pitch_deg, self.robot_xz(rob_rc), local_yaw)
         return d_clean
+
+
+class DeepSlamMapper(DeepStereoMapper):
+    """Use deep stereo evidence with the continuous-pose navigation loop."""
+
+    def __init__(self, *args, cam_fwd_off, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.cam_fwd_off = cam_fwd_off
+        self.d_hi = self.d_hi_deep  # VO should use RAFT's range, including close features.
+        self.num_disp = self.d_hi_deep  # disparity plot scale
+        # same camera watchdog counters as the classical mapper
+        self.blind_frames = self.frozen_frames = 0
+        self._prev_rgb_left = None
 
 
 # ---- the pipelines that can be run (RUN_METHODS picks from these; the deep rows form an ablation ladder) ----
@@ -770,6 +828,13 @@ METHODS = {
                           seg_ground=True, seg_evidence=True, mono_fill=False),
     "deep":          dict(kind="deep", label="Full deep (RAFT + seg + mono fusion)",
                           seg_ground=True, seg_evidence=True, mono_fill=True),
+    # Compare RAFT with VO off and on, then add segmentation and mono fill.
+    "deep_raft_odom": dict(kind="deep", label="RAFT + noisy odometry", visual_odometry=False,
+                           seg_ground=False, seg_evidence=False, mono_fill=False),
+    "deep_raft_slam": dict(kind="deep", label="RAFT + stereo SLAM", visual_odometry=True,
+                           seg_ground=False, seg_evidence=False, mono_fill=False),
+    "deep_slam":      dict(kind="deep", label="RAFT + seg + mono + stereo SLAM", visual_odometry=True,
+                           seg_ground=True, seg_evidence=True, mono_fill=True),
 }
 
 
@@ -1062,12 +1127,37 @@ class LiveStereoPlotter:
 # =====================================================================
 # 8. ONE FULL NAVIGATION EPISODE WITH A CHOSEN VISION METHOD
 # =====================================================================
-def run_navigation(method_key):
+# The optional runner lets the SLAM script pass in its own entry point.
+# def run_navigation(method_key):
+def run_navigation(method_key, *, slam_runner=None):
     """Runs one episode (fresh simulator, fresh mapper, fresh TIMES) and returns the results dict."""
     global GPU_SYNC
     spec = METHODS[method_key]
     label = spec["label"]
     print(f"\n{'=' * 72}\n RUN: {label}  [{method_key}]\n{'=' * 72}")
+
+    # The VO switch also selects the continuous loop, even when VO is off.
+    if "visual_odometry" in spec:
+        if slam_runner is None:
+            from deep_slam_test_2 import run_navigation as slam_runner
+
+        def make_mapper(frame, **camera):
+            global GPU_SYNC
+            mapper = DeepSlamMapper.from_frame(
+                frame, **camera, seg_ground=spec["seg_ground"],
+                seg_evidence=spec["seg_evidence"], mono_fill=spec["mono_fill"],
+            )
+            GPU_SYNC = mapper.cuda_sync
+            return mapper
+
+        TIMES.clear()
+        try:
+            return slam_runner(
+                mapper_factory=make_mapper, visual_odometry=spec["visual_odometry"],
+                output_path=f"occupancy_final_{method_key}.png",
+            )
+        finally:
+            GPU_SYNC = _no_sync
 
     controller, occ_grid, log_odds, rob_rc, exit_rc, pitch_deg = init_environment()
     try:
@@ -1173,9 +1263,11 @@ def run_navigation(method_key):
 
 
 COMPARE_ROWS = ("success", "path_m", "optimal_m", "spl", "collisions", "rotations", "nav_steps", "frames",
+                "pose_err_m", "yaw_err_deg", "vo_fused", "vo_rejected", "loop_closures", "vo_ms_per_call",
                 "blocked_precision", "blocked_recall", "blocked_f1", "false_free_rate", "phantom_rate", "coverage",
                 "perception_ms_per_frame", "disparity_ms_per_call", "mono_depth_ms_per_call",
                 "segmentation_ms_per_call", "fusion_ms_per_call", "ground_ms_per_call", "mapping_ms_per_call",
+                "mapping_prepare_ms_per_call", "map_update_ms_per_call",
                 "planning_ms_per_call", "gpu_peak_mb")
 
 
@@ -1200,8 +1292,16 @@ def print_comparison(results):
 # MAIN
 # =====================================================================
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Compare stereo navigation methods.")
+    parser.add_argument("--methods", nargs="+", choices=METHODS, default=RUN_METHODS,
+                        help="methods to run, for example deep_raft_odom deep_raft_slam")
+    args = parser.parse_args()
     all_results = {}
-    for key in RUN_METHODS:                  # each run starts only after the previous one has fully finished
+    # --methods overrides RUN_METHODS for a single comparison.
+    # for key in RUN_METHODS:                  # each run starts only after the previous one has fully finished
+    for key in args.methods:                 # each run starts only after the previous one has fully finished
         all_results[key] = run_navigation(key)
     print_comparison(all_results)
 
